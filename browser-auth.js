@@ -1,6 +1,6 @@
 const { setTimeout: delay } = require('node:timers/promises');
 const { fork } = require('node:child_process');
-const { Cookie, Session, ORIGIN } = require('./auth');
+const { Cookie, Session, retryAfterMilliseconds, ORIGIN } = require('./auth');
 const { waitForSignal } = require('./bridge-stream');
 
 function retryableSessionFailure(error) {
@@ -93,6 +93,8 @@ function authenticationLocation(url) {
     return `host=${location.hostname || 'none'} route=${route}`;
 }
 
+const isDuoOrigin = origin => /^https:\/\/api-[0-9a-f]{8}\.duosecurity\.com$/.test(origin);
+
 async function browserLogin(session, credentials, signal, trace = () => {}, launcher, keepOpen = false, headless = true, { force = false, recoverSession = false } = {}) {
     if (keepOpen && !signal) throw new Error('Diagnostic browser requires disconnect signal');
     const bounded = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(180000)]);
@@ -124,7 +126,8 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
     let retained = false;
     let closing;
     let phase = 'launch';
-    let submitted = false;
+    let submitted = false, visitedDuo = false;
+    let navigationFailure;
     const release = () => signal?.removeEventListener('abort', close);
     const close = () => { release(); return closing ??= browser?.close().catch(() => {}); };
     bounded.addEventListener('abort', close, { once: true });
@@ -179,23 +182,28 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             return { ...result, headers: new Headers(result.headers), body: null };
         };
         let inspectAt = Date.now() + 10000;
-        let navigationFailure;
         page.on('framenavigated', frame => {
             if (frame !== page.mainFrame()) return;
             navigationVersion++;
+            visitedDuo ||= isDuoOrigin(new URL(frame.url()).origin);
             inspectAt = Date.now() + 10000;
             trace(`Authentication navigation: ${authenticationLocation(frame.url())}`);
         });
         page.on('response', response => {
             if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return;
             trace(`Authentication response: ${authenticationLocation(response.url())} status=${response.status()}`);
+            const origin = new URL(response.url()).origin;
+            const status = response.status();
+            visitedDuo ||= isDuoOrigin(origin);
             navigationFailure = undefined;
-            if (new URL(response.url()).origin === ORIGIN && response.status() >= 400) {
-                const retryAfter = response.headers()['retry-after'];
-                const milliseconds = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
+            if (isDuoOrigin(origin) && (status === 408 || status === 429 || status >= 500)) {
+                navigationFailure = Object.assign(new Error('Duo MFA is temporarily unavailable'), {
+                    code: 'DUO_UNAVAILABLE', status, retryAfterMs: retryAfterMilliseconds(new Headers(response.headers()))
+                });
+            } else if (origin === ORIGIN && status >= 400) {
                 navigationFailure = Object.assign(new Error('GENAI login page unavailable'), {
                     code: 'SESSION_UNAVAILABLE', status: response.status(),
-                    retryAfterMs: Number.isFinite(milliseconds) ? Math.min(Math.max(0, milliseconds), 86400000) : 0
+                    retryAfterMs: retryAfterMilliseconds(new Headers(response.headers()))
                 });
             }
         });
@@ -203,6 +211,10 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
             const code = /\b(ERR_[A-Z0-9_]+)\b/.exec(request.failure()?.errorText || '')?.[1] || 'UNKNOWN';
             trace(`Authentication navigation failed: ${authenticationLocation(request.url())} code=${code}`);
+            if (code !== 'ERR_ABORTED' && code !== 'UNKNOWN' && isDuoOrigin(new URL(request.url()).origin)) {
+                visitedDuo = true;
+                navigationFailure = Object.assign(new Error('Could not reach the Duo MFA page'), { code: 'DUO_UNAVAILABLE' });
+            }
         });
         phase = 'webui-entry';
         trace('Opening GENAI home page');
@@ -215,7 +227,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             bounded.throwIfAborted();
             if (navigationFailure) {
                 const error = navigationFailure;
-                if (submitted || ![502, 503, 504].includes(error.status) || entryRetries >= 2 || error.retryAfterMs > 10000) throw error;
+                if (submitted || visitedDuo || ![502, 503, 504].includes(error.status) || entryRetries >= 2 || error.retryAfterMs > 10000) throw error;
                 const milliseconds = Math.max(1000 * 2 ** entryRetries, error.retryAfterMs);
                 entryRetries++;
                 phase = 'webui-entry';
@@ -228,7 +240,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
                 continue;
             }
             const origin = new URL(page.url()).origin;
-            const duo = /^https:\/\/api-[0-9a-f]{8}\.duosecurity\.com$/.test(origin);
+            const duo = isDuoOrigin(origin);
             const entry = origin === ORIGIN && !submitted && !signInStarted;
             const stage = duo ? 'Waiting for Duo MFA / browser confirmation' : origin === 'https://websso.um.edu.mo' ? 'Waiting for UMPASS / MFA' : entry ? 'Waiting for GENAI sign-in page' : origin === ORIGIN ? 'Checking GENAI callback' : 'Waiting for identity redirect';
             if (stage !== lastStage) {
@@ -334,10 +346,14 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             await delay(1000, undefined, { signal: bounded });
         }
     } catch (error) {
+        if (!bounded.aborted && navigationFailure?.code === 'DUO_UNAVAILABLE') {
+            phase = 'duo-navigation';
+            error = navigationFailure;
+        }
         const navigationCode = /\b(ERR_[A-Z0-9_]+)\b/.exec(error?.message || '')?.[1];
         if (navigationCode) error.code = navigationCode;
         else if (/^[A-Z0-9_]+$/.test(error.cause?.code || '')) error.code = error.cause.code;
-        error.retryAuthentication = !submitted && !bounded.aborted;
+        error.retryAuthentication = !submitted && !visitedDuo && !bounded.aborted;
         const code = bounded.aborted ? bounded.reason?.name : error.code || error.name;
         trace(`Browser login failed: phase=${phase} code=${typeof code === 'string' && /^[A-Za-z0-9_]+$/.test(code) ? code : 'UNKNOWN'}`);
         throw error;

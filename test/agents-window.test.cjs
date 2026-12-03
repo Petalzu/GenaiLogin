@@ -11,7 +11,7 @@ const executablePath = process.env.GENAI_TEST_VSCODE_PATH;
 
 test('installed bridge starts in Agents alone and survives editor-window handover', {
     skip: !executablePath, timeout: 90000
-}, async () => {
+}, async context => {
     const { _electron } = require('playwright-core');
     const { requestSharedState } = require('../dist/shared-control');
     const probe = createServer();
@@ -21,15 +21,18 @@ test('installed bridge starts in Agents alone and survives editor-window handove
     const root = await fs.mkdtemp(join(tmpdir(), 'genai-agents-'));
     const userData = join(root, 'data');
     const extensions = join(root, 'extensions');
-    const manifest = require('../package.json');
+    const fixture = process.env.GENAI_TEST_EXTENSION_PATH || join(__dirname, '..');
+    const manifest = JSON.parse(await fs.readFile(join(fixture, 'package.json'), 'utf8'));
+    context.diagnostic(`Testing installed production fixture ${manifest.version}`);
     const extension = join(extensions, `${manifest.publisher}.${manifest.name}-${manifest.version}`);
     const args = [`--user-data-dir=${userData}`, `--extensions-dir=${extensions}`, '--locale=en',
         '--skip-welcome', '--skip-release-notes', '--disable-workspace-trust', '--disable-updates',
         '--disable-extension=GitHub.copilot-chat'];
     const env = { ...process.env, ELECTRON_RUN_AS_NODE: undefined };
     let app;
-    async function waitFor(check, message) {
-        const deadline = Date.now() + 15000;
+    let completed = false;
+    async function waitFor(check, message, timeout = 15000) {
+        const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
             const value = await check();
             if (value) return value;
@@ -37,7 +40,7 @@ test('installed bridge starts in Agents alone and survives editor-window handove
         }
         assert.fail(message);
     }
-    async function stateWhere(check) {
+    async function stateWhere(check, timeout) {
         return waitFor(async () => {
             try {
                 const payload = await requestSharedState(port, 'status', {
@@ -47,7 +50,7 @@ test('installed bridge starts in Agents alone and survives editor-window handove
             } catch (error) {
                 if (error.code !== 'ECONNREFUSED') throw error;
             }
-        }, 'The expected bridge owner did not become reachable');
+        }, 'The expected bridge owner did not become reachable', timeout);
     }
     async function openWindow(agents) {
         const opened = app.waitForEvent('window', { timeout: 15000 });
@@ -79,16 +82,17 @@ test('installed bridge starts in Agents alone and survives editor-window handove
         await fs.mkdir(extension, { recursive: true });
         await fs.mkdir(join(userData, 'User'), { recursive: true });
         await fs.writeFile(join(extension, 'package.json'), JSON.stringify(manifest));
-        await fs.cp(join(__dirname, '..', 'dist'), join(extension, 'dist'), { recursive: true });
-        await fs.cp(join(__dirname, '..', 'media'), join(extension, 'media'), { recursive: true });
+        await fs.cp(join(fixture, 'dist'), join(extension, 'dist'), { recursive: true });
+        await fs.cp(join(fixture, 'media'), join(extension, 'media'), { recursive: true });
         await fs.writeFile(join(userData, 'User', 'settings.json'), JSON.stringify({
-            'genai-login.port': port, 'genai-login.imageMcp.enabled': false,
+            'genai-login.port': port,
             'telemetry.telemetryLevel': 'off', 'update.mode': 'none', 'window.restoreWindows': 'none'
         }));
         app = await _electron.launch({ executablePath, args: [...args, '--agents'], env, timeout: 20000 });
         const initialAgents = await app.firstWindow();
         await initialAgents.waitForURL(/\/sessions\//);
-        const initial = await stateWhere(state => state.listening && !state.active);
+        // The first window still has to start its extension host and finish startup.
+        const initial = await stateWhere(state => state.listening && !state.active, 35000);
         await waitForActivations(1);
         assert.equal(app.windows().length, 1, 'Cold startup must not require an editor window');
         const editor = await openWindow(false);
@@ -114,9 +118,11 @@ test('installed bridge starts in Agents alone and survives editor-window handove
         await app.close();
         app = undefined;
         await assert.rejects(requestSharedState(port, 'status'), { code: 'ECONNREFUSED' });
+        completed = true;
     } finally {
         try { await app?.close(); } finally {
-            await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+            if (!completed && process.env.GENAI_TEST_KEEP_FAILED === '1') context.diagnostic(`Preserved isolated test profile: ${root}`);
+            else await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
         }
     }
 });

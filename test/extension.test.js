@@ -28,7 +28,7 @@ suite('Extension Test Suite', () => {
 		assert.ok(extension);
 		await extension.activate();
 		const commands = await vscode.commands.getCommands(true);
-		for (const name of ['connect', 'diagnose', 'credentials', 'disconnect', 'clear', 'models', 'mcp', 'port']) assert.ok(commands.includes(`genai-login.${name}`));
+		for (const name of ['connect', 'diagnose', 'credentials', 'disconnect', 'clear', 'models', 'port']) assert.ok(commands.includes(`genai-login.${name}`));
 		const port = vscode.workspace.getConfiguration('genai-login').get('port', 58379);
 		const response = await fetch(`http://127.0.0.1:${port}/internal/status`, {
 			headers: { Authorization: 'Bearer local-browser-session' }, signal: AbortSignal.timeout(3000)
@@ -68,33 +68,22 @@ suite('Extension Test Suite', () => {
 		assert.equal(view.name, 'GENAI Login');
 		assert.equal(extension.packageJSON.contributes.viewsContainers.activitybar[0].title, 'GENAI Login');
 	});
-	test('One-click drawing MCP enables a native server and discovers its tool inside VS Code', async function () {
-		this.timeout(15000);
-		const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
-		const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
+	test('The retired drawing MCP is absent from the extension and bridge', async () => {
 		const extension = vscode.extensions.getExtension('Petalzu.genai-login');
 		await extension.activate();
-		assert.ok(extension.packageJSON.contributes.mcpServerDefinitionProviders.some(provider => provider.id === 'genai-login.drawing'));
-		assert.equal(typeof vscode.lm.registerMcpServerDefinitionProvider, 'function');
-		const configuration = vscode.workspace.getConfiguration('genai-login');
-		const previous = configuration.inspect('imageMcp.enabled').globalValue;
-		const client = new Client({ name: 'genai-vscode-host', version: '1.0.0' });
-		try {
-			await vscode.commands.executeCommand('genai-login.mcp');
-			await vscode.commands.executeCommand('genai-login.mcp');
-			assert.equal(vscode.workspace.getConfiguration('genai-login').get('imageMcp.enabled'), true);
-			const port = configuration.get('port', 58379);
-			await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
-				requestInit: { headers: { Authorization: 'Bearer local-browser-session' } }
-			}));
-			assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), ['generate_image']);
-		} finally {
-			await client.close();
-			await configuration.update('imageMcp.enabled', previous, vscode.ConfigurationTarget.Global);
-		}
+		assert.equal(extension.packageJSON.contributes.mcpServerDefinitionProviders, undefined);
+		assert.equal(extension.packageJSON.contributes.configuration.properties['genai-login.imageMcp.enabled'], undefined);
+		assert.ok(!(await vscode.commands.getCommands()).includes('genai-login.mcp'));
+		const port = vscode.workspace.getConfiguration('genai-login').get('port', 58379);
+		const response = await fetch('http://127.0.0.1:' + port + '/mcp', {
+			method: 'POST', headers: { Authorization: 'Bearer local-browser-session' }, signal: AbortSignal.timeout(3000)
+		});
+		assert.equal(response.status, 404);
+		await response.arrayBuffer();
 	});
 	test('Browser authentication child starts and cancels inside the VS Code host without network access', async function () {
-		this.timeout(15000);
+		// Cancellation during launch can wait for the 30-second Edge launch deadline.
+		this.timeout(45000);
 		const { Session } = require('../dist/auth');
 		const { browserLogin } = require('../dist/browser-auth');
 		const controller = new AbortController();

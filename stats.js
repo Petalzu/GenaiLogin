@@ -200,15 +200,17 @@ function createHistory(storage, onError = () => {}, recordStore) {
 		return copySnapshot(value);
 	};
 	const save = () => {
-		shared.requested = deltaSnapshot();
+		shared.requested = true;
 		if (shared.saving) return;
 		shared.saving = true;
 		shared.pending = shared.pending.then(async () => {
-			while (shared.requested) {
-				const value = shared.requested; shared.requested = undefined;
-				try { await (shared.recordStore || storage).update(shared.key, value, storage.get(legacyKey)); } catch { onError(); }
-			}
-		}).finally(() => { shared.saving = false; });
+			try {
+				while (shared.requested) {
+					shared.requested = false;
+					try { await (shared.recordStore || storage).update(shared.key, deltaSnapshot(), storage.get(legacyKey)); } catch { onError(); }
+				}
+			} finally { shared.saving = false; } // Release in the same turn as the final dirty check.
+		});
 	};
 	return {
 		start() { total.requests++; shared.snapshotCache = undefined; save(); },
@@ -310,17 +312,60 @@ function commitRequest(stats, requestStats) {
 	return true;
 }
 
+function createJsonUsageParser(formatting, requestStats) {
+	let chunks = [];
+	let bytes = 0;
+	let packed;
+	return {
+		formatting,
+		consume(chunk) {
+			if (!requestStats || !chunks || !chunk.byteLength) return;
+			const end = bytes + chunk.byteLength;
+			if (end > MAX_JSON_STATS_BODY) {
+				chunks = packed = undefined;
+				return;
+			}
+			// Defer UTF-8 decoding until the response fits the inspection budget.
+			// Pack very fragmented responses to bound the number of retained buffers.
+			if (packed || chunks.length >= 64) {
+				if (!packed || end > packed.length) {
+					const buffer = Buffer.allocUnsafe(Math.min(MAX_JSON_STATS_BODY, Math.max(4096, end * 2)));
+					if (packed) buffer.set(packed.subarray(0, bytes));
+					else {
+						let offset = 0;
+						for (const part of chunks) { buffer.set(part, offset); offset += part.byteLength; }
+						chunks.length = 0;
+					}
+					packed = buffer;
+				}
+				packed.set(chunk, bytes);
+			} else chunks.push(chunk);
+			bytes = end;
+		},
+		finish() {
+			if (!chunks) return;
+			const parts = chunks;
+			chunks = undefined;
+			if (!bytes) return;
+			const body = packed ? packed.subarray(0, bytes) :
+				parts.length === 1 && Buffer.isBuffer(parts[0]) ? parts[0] : Buffer.concat(parts, bytes);
+			packed = undefined;
+			try { applyUsage(requestStats, JSON.parse(body.toString('utf8')).usage); } catch {}
+		}
+	};
+}
+
 function createUsageParser(contentType, requestStats) {
 	const isEventStream = contentType.toLowerCase().includes('text/event-stream');
 	const formatting = { contentChunks: 0, contentNewlines: 0, reasoningAfterContent: 0,
 		mixedReasoningContent: 0, reasoningChunks: 0, toolCallChunks: 0, reasoningIdChunks: 0,
 		emptyNullStopReasonChunks: 0, emptyNullTokenIdsChunks: 0, emptyMissingDeltaChunks: 0,
 		parsedEvents: 0, invalidEvents: 0, droppedEvents: 0, eventStream: isEventStream };
+	if (!isEventStream) return createJsonUsageParser(formatting, requestStats);
 	const contentChoices = new Set();
 	let lineBuffer = '';
-	let jsonBuffer = '';
 	let finished = false;
-	const decoder = new StringDecoder('utf8');
+	let decoder;
 	let droppingLine = false;
 	let eventData = '';
 	let droppingEvent = false;
@@ -341,8 +386,10 @@ function createUsageParser(contentType, requestStats) {
 					typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0 ||
 					typeof delta.reasoning === 'string' && delta.reasoning.length > 0 ||
 					typeof delta.thinking === 'string' && delta.thinking.length > 0;
-				if (hasReasoning) formatting.reasoningChunks++;
-				if (contentChoices.has(index) && hasReasoning) formatting.reasoningAfterContent++;
+				if (hasReasoning) {
+					formatting.reasoningChunks++;
+					if (contentChoices.has(index)) formatting.reasoningAfterContent++;
+				}
 				if (delta.cot_id || delta.reasoning_opaque || delta.signature) formatting.reasoningIdChunks++;
 				if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) formatting.toolCallChunks++;
 				if (!hasReasoning && !delta.content && !delta.tool_calls?.length && !delta.function_call && !delta.refusal && !choice.finish_reason) {
@@ -405,30 +452,15 @@ function createUsageParser(contentType, requestStats) {
 		consumeEvent,
 		consume(chunk) {
 			if (finished || !requestStats) return;
-			const text = decoder.write(chunk);
-			if (isEventStream) {
-				consumeEventStream(text);
-				return;
-			}
-			if (jsonBuffer !== null) {
-				jsonBuffer = jsonBuffer.length + text.length <= MAX_JSON_STATS_BODY ? jsonBuffer + text : null;
-			}
+			decoder ??= new StringDecoder('utf8');
+			consumeEventStream(decoder.write(chunk));
 		},
 		finish() {
 			if (finished || !requestStats) return;
-			if (isEventStream) {
-				consumeEventStream(decoder.end());
-				if (lineBuffer && !droppingLine) processLine(lineBuffer);
-				flushEvent();
-				lineBuffer = '';
-				finished = true;
-				return;
-			}
-			if (jsonBuffer !== null) {
-				jsonBuffer += decoder.end();
-				try { applyUsage(requestStats, JSON.parse(jsonBuffer).usage); } catch {}
-			}
-			jsonBuffer = '';
+			if (decoder) consumeEventStream(decoder.end());
+			if (lineBuffer && !droppingLine) processLine(lineBuffer);
+			flushEvent();
+			lineBuffer = '';
 			finished = true;
 		}
 	};

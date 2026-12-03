@@ -12,8 +12,7 @@ export default defineConfig((async () => {
 	const userData = new URL(agents ? './.vscode-test/isolated-agents-data/' : './.vscode-test/isolated-user-data/', import.meta.url);
 	await mkdir(new URL('User/', userData), { recursive: true });
 	await writeFile(new URL('User/settings.json', userData), JSON.stringify({
-		'genai-login.port': port,
-		'genai-login.imageMcp.enabled': false
+		'genai-login.port': port
 	}));
 	return {
 		files: 'test/**/*.test.js',

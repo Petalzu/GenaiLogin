@@ -1,14 +1,28 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { Session, createKeepaliveSchedule, createSessionPersistence, forms, login } = require(process.env.GENAI_AUTH_MODULE || '../auth');
+const authModule = require.resolve(process.env.GENAI_AUTH_MODULE || '../auth');
+const { Session, createKeepaliveSchedule, createSessionPersistence, retryAfterMilliseconds, forms, login } = require(authModule);
 test('forms preserve hidden values and decode entities', () => {
     const [form] = forms('<form method="post" action="/login?a=1&amp;b=2"><input name="csrf" type="hidden" value="a&amp;b"><input name="Password" type="password"></form>', 'https://websso.um.edu.mo/');
     assert.equal(form.action, 'https://websso.um.edu.mo/login?a=1&b=2');
     assert.equal(form.fields[0].value, 'a&b');
 });
+test('forms preserve document order, HTML defaults and template field boundaries', () => {
+    const html = '<input name=outside><FORM action="../sign?a=1&amp;b=2" method=post>' +
+        '<div><INPUT NAME=user><input name=nonce value="a&amp;b" type=hidden></div>' +
+        '<template><input name=inert></template><input value=unnamed></FORM>' +
+        '<form><input name=second>';
+    const url = 'https://example.invalid/path/start';
+    assert.deepEqual(forms(html, url), [
+        { action: 'https://example.invalid/sign?a=1&b=2', method: 'POST', fields: [
+            { name: 'user', type: 'text', value: '' }, { name: 'nonce', type: 'hidden', value: 'a&b' }] },
+        { action: url, method: 'GET', fields: [{ name: 'second', type: 'text', value: '' }] }
+    ]);
+});
 test('untrusted destinations are refused before fetch', async () => {
     await assert.rejects(new Session().request('https://example.com'), /Untrusted/);
     await assert.rejects(new Session().request('http://websso.um.edu.mo'), /Untrusted/);
+    await assert.rejects(new Session().request('https://chat.genai.um.edu.mo:25'), /Untrusted/);
 });
 test('rejected credentials are submitted only once', async () => {
     let posts = 0;
@@ -43,6 +57,20 @@ test('redirect cookies are retained and restored', async () => {
         assert.match(await restored.jar.getCookieString('https://chat.genai.um.edu.mo/'), /session=test/);
     } finally { global.fetch = original; }
 });
+test('old responses cannot rotate cookies in a freshly verified session', async () => {
+    const origin = 'https://chat.genai.um.edu.mo';
+    const session = new Session();
+    const reply = Promise.withResolvers(), requested = Promise.withResolvers();
+    const old = session.request(origin, { fetch: async () => { requested.resolve(); return reply.promise; } });
+    await requested.promise;
+    const verified = new Session();
+    await verified.jar.setCookie('token=new; Path=/; Secure', origin);
+    session.jar = verified.jar;
+    reply.resolve(new Response('{}', { headers: { 'set-cookie': 'token=old; Path=/; Secure' } }));
+    await (await old).body.cancel();
+    assert.equal(await session.jar.getCookieString(origin), 'token=new');
+});
+
 test('session checks distinguish expiry from transient responses and release bodies', async () => {
     for (const status of [200, 401, 403, 429, 500, 503]) {
         let cancelled = false;
@@ -68,7 +96,8 @@ test('only verified identity HTML is treated as an expired session', async () =>
 });
 test('session runtime does not load the HTML parser', () => {
     const { spawnSync } = require('node:child_process');
-    const result = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(require.resolve('../auth'))}); if (Object.keys(require.cache).some(file => /node_modules[\\\\/]cheerio[\\\\/]/.test(file))) process.exitCode = 1;`]);
+    const formsModule = require('node:path').join(require('node:path').dirname(authModule), 'auth-forms.js');
+    const result = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(authModule)}); if (require.cache[${JSON.stringify(formsModule)}] || require.cache[require.resolve('parse5')]) process.exitCode = 1;`]);
     assert.equal(result.status, 0, result.stderr?.toString());
 });
 test('session persistence skips access-only changes and reports failures without rejecting', async () => {
@@ -86,6 +115,63 @@ test('session persistence skips access-only changes and reports failures without
     assert.deepEqual(states, ['error']);
     assert.equal(writes, 1);
 });
+
+test('unchanged cookies skip serialization and the next save tracks rotations, expiry and jar replacement', async () => {
+    const origin = 'https://chat.genai.um.edu.mo';
+    const seed = new Session();
+    await seed.jar.setCookie('token=test; Secure; Path=/', origin);
+    const session = new Session(seed.jar.toJSON());
+    const jar = session.jar;
+    const toJSON = jar.toJSON.bind(jar);
+    let serialized = 0;
+    jar.toJSON = () => { serialized++; return toJSON(); };
+    const writes = [];
+    const persistence = createSessionPersistence(session, {
+        store: async (key, snapshot) => { assert.equal(key, 'session'); writes.push(JSON.parse(snapshot).cookies); }
+    }, () => true, undefined, true);
+
+    await session.request(origin, { fetch: async () => new Response('{}') });
+    assert.equal(await persistence.save(), true);
+    assert.equal(serialized, 1);
+    assert.equal(writes.length, 0);
+
+    await session.request(origin, { fetch: async () => new Response('{}', {
+        headers: { 'set-cookie': 'token=rotated; Secure; Path=/' }
+    }) });
+    assert.equal(await persistence.save(), true);
+    assert.equal(await persistence.save(), true);
+    assert.equal(serialized, 2);
+    assert.deepEqual(writes.map(cookies => cookies[0].value), ['rotated']);
+
+    await jar.setCookie('temporary=expired; Max-Age=0; Secure; Path=/', origin);
+    assert.equal(await persistence.save(), true);
+    assert.ok(writes.at(-1).some(cookie => cookie.key === 'temporary'));
+    await session.request(origin, { fetch: async () => new Response('{}') });
+    assert.equal(await persistence.save(), true);
+    assert.ok(!writes.at(-1).some(cookie => cookie.key === 'temporary'));
+
+    session.jar = new Session().jar;
+    assert.equal(await persistence.save(), true);
+    assert.deepEqual(writes.at(-1), []);
+    assert.equal(writes.length, 4);
+});
+test('a session change just after a write drains is not lost', async () => {
+    const started = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    const writes = [];
+    let value = 'first';
+    const persistence = createSessionPersistence({ jar: { toJSON: () => ({ cookies: [{ value }] }) } }, {
+        store(_key, snapshot) { writes.push(JSON.parse(snapshot).cookies[0].value); started.resolve(); return gate.promise; }
+    }, () => true);
+    const first = persistence.save();
+    await started.promise;
+    gate.resolve();
+    await Promise.resolve();
+    value = 'second';
+    assert.deepEqual(await Promise.all([first, persistence.save()]), [true, true]);
+    assert.deepEqual(writes, ['first', 'second']);
+});
+
 test('session writes are coalesced and serialized across connection changes', async () => {
     const { setImmediate: nextTurn } = require('node:timers/promises');
     const writes = [];
@@ -182,7 +268,13 @@ test('expiry deadline cannot be postponed by chat activity and does not cause ti
     assert.equal(schedule.snapshot().expiring, true);
     assert.equal(schedule.snapshot().nextCheckAt, 180000);
     now = 180000; schedule.checked();
-    assert.equal(schedule.snapshot().nextCheckAt, 210000);
+    // A valid session after the indicated expiry returns to normal polling.
+    assert.equal(schedule.snapshot().nextCheckAt, now + 120000);
+    for (let index = 0; index < 3; index++) {
+        now += 120000;
+        schedule.checked();
+        assert.equal(schedule.snapshot().nextCheckAt, now + 120000);
+    }
 });
 
 test('failed health checks back off, honor rate limits and reset after real success', () => {
@@ -198,6 +290,10 @@ test('failed health checks back off, honor rate limits and reset after real succ
     schedule.activity();
     assert.equal(schedule.snapshot().nextCheckAt, now + 600000);
     schedule.checked();
+    schedule.expedite(now);
+    assert.equal(schedule.snapshot().nextCheckAt, now + 600000);
+    now += 600000;
+    schedule.checked();
     assert.equal(schedule.snapshot().nextCheckAt, now + 120000);
 });
 test('success after a failed health attempt does not produce immediate repeated checks', () => {
@@ -205,6 +301,14 @@ test('success after a failed health attempt does not produce immediate repeated 
     const schedule = createKeepaliveSchedule({}, () => now);
     now += 300000; schedule.failed(); schedule.activity();
     assert.equal(schedule.snapshot().nextCheckAt, now + 120000);
+});
+test('Retry-After preserves the later deadline across units and beyond a day', () => {
+    const now = Date.UTC(2026, 0, 1);
+    const wait = 48 * 60 * 60 * 1000;
+    for (const value of [String(wait / 1000), new Date(now + wait).toUTCString()]) {
+        assert.equal(retryAfterMilliseconds(new Headers({ 'retry-after': value }), now), wait);
+        assert.equal(retryAfterMilliseconds(new Headers({ 'retry-after': value, 'retry-after-ms': String(wait + 1) }), now), wait + 1);
+    }
 });
 test('existing stream bytes do not prove that an expired token can accept new requests', () => {
     let now = 0;

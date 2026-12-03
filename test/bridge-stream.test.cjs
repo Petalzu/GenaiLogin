@@ -65,7 +65,7 @@ test('admission queue deadlines release waiters without cancelling active reques
 test('production network bundle preserves streaming, cookies and request cancellation', { timeout: 5000 }, async () => {
 	const http = require('node:http');
 	const { Agent, fetch } = require('../dist/upstream');
-	const agent = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+	const agent = new Agent();
 	let release;
 	const server = http.createServer((request, response) => {
 		response.writeHead(200, { 'content-type': 'text/event-stream', 'set-cookie': 'token=test; HttpOnly' });
@@ -99,7 +99,62 @@ test('production network bundle preserves streaming, cookies and request cancell
 const http = require('node:http');
 const { once } = require('node:events');
 const { createHash } = require('node:crypto');
-const { Agent, fetch } = require('undici');
+const { Agent, fetch } = require('../dist/upstream');
+
+test('production transport reuses a socket and preserves redirects, headers and compressed bytes', { timeout: 5000 }, async () => {
+	const { buffer } = require('node:stream/consumers');
+	const zlib = require('node:zlib');
+	const payload = Buffer.from('compressed content\n'.repeat(4096));
+	const responses = [
+		['gzip', zlib.gzipSync(payload)],
+		['gzip, br', zlib.brotliCompressSync(zlib.gzipSync(payload))],
+		['deflate', zlib.deflateSync(payload)],
+		['deflate', zlib.deflateRawSync(payload)]
+	];
+	if (zlib.zstdCompressSync) responses.push(['zstd', zlib.zstdCompressSync(payload)]);
+	const sockets = new Set();
+	const uploads = [], visits = [];
+	const server = http.createServer(async (request, response) => {
+		sockets.add(request.socket);
+		visits.push(request.url);
+		if (request.method === 'POST') uploads.push(await buffer(request));
+		if (request.url === '/redirect') return response.writeHead(307, {
+			location: '/unrequested', 'retry-after': '4', 'set-cookie': ['one=1; Path=/', 'two=2; Path=/']
+		}).end();
+		if (request.url === '/empty') return response.writeHead(204).end();
+		const [encoding, bytes] = responses[Number(request.url.slice(1))];
+		response.writeHead(200, { 'content-encoding': encoding });
+		response.end(bytes);
+	});
+	server.listen(0, '127.0.0.1');
+	await once(server, 'listening');
+	const endpoint = 'http://127.0.0.1:' + server.address().port;
+	const dispatcher = new Agent();
+	const send = (path, options) => fetch(endpoint + path, { dispatcher, redirect: 'manual', ...options });
+	try {
+		const redirect = await send('/redirect', { method: 'POST', body: payload });
+		assert.equal(redirect.status, 307);
+		assert.equal(redirect.url, endpoint + '/redirect');
+		assert.equal(redirect.headers.get('Location'), '/unrequested');
+		assert.equal(redirect.headers.has('Retry-After'), true);
+		assert.equal(redirect.headers.get('Retry-After'), '4');
+		assert.deepEqual(redirect.headers.getSetCookie(), ['one=1; Path=/', 'two=2; Path=/']);
+		assert.deepEqual(uploads, [payload]);
+		assert.equal((await buffer(redirect.readable)).length, 0);
+		for (let index = 0; index < responses.length; index++) {
+			const result = await send('/' + index);
+			assert.equal(result.ok, true);
+			assert.deepEqual(await buffer(result.readable), payload);
+		}
+		assert.equal((await send('/empty')).body, null);
+		assert.equal(visits.includes('/unrequested'), false);
+		assert.equal(sockets.size, 1);
+	} finally {
+		await dispatcher.destroy();
+		server.closeAllConnections();
+		await new Promise(resolve => server.close(resolve));
+	}
+});
 
 test('already cancelled or closed connections release listeners immediately', () => {
 	for (const closed of [false, true]) {
@@ -132,7 +187,7 @@ test('HTTP delayed headers, silent body and large slow-consumed output preserve 
 			response.end('data: [DONE]\n\n');
 		})().catch(error => { serverError = error; response.destroy(); });
 	});
-	const dispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+	const dispatcher = new Agent();
 	server.listen(0, '127.0.0.1');
 	await once(server, 'listening');
 	const actual = createHash('sha256');
@@ -143,7 +198,7 @@ test('HTTP delayed headers, silent body and large slow-consumed output preserve 
 	const lifetime = createRequestLifetime(sink, new AbortController().signal);
 	try {
 		const result = await fetch(`http://127.0.0.1:${server.address().port}`, { dispatcher, signal: lifetime.signal });
-		await forwardBody(result.body, sink, lifetime, () => {}, true);
+		await forwardBody(result.readable, sink, lifetime, () => {}, true);
 		assert.equal(actual.digest('hex'), expected.digest('hex'));
 		assert.equal(serverError, undefined);
 	} finally {
@@ -164,13 +219,13 @@ test('cancellation interrupts a silent upstream body and closes its socket', { t
 	});
 	server.listen(0, '127.0.0.1');
 	await once(server, 'listening');
-	const dispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+	const dispatcher = new Agent();
 	const parent = new AbortController();
 	const sink = new Writable({ write(chunk, encoding, callback) { callback(); } });
 	const lifetime = createRequestLifetime(sink, parent.signal);
 	try {
 		const result = await fetch(`http://127.0.0.1:${server.address().port}`, { dispatcher, signal: lifetime.signal });
-		const forwarding = forwardBody(result.body, sink, lifetime, () => {}, true);
+		const forwarding = forwardBody(result.readable, sink, lifetime, () => {}, true);
 		parent.abort();
 		await assert.rejects(forwarding, { name: 'AbortError' });
 		await closed;
@@ -192,18 +247,19 @@ test('default idle timeout is disabled even during long silence', context => {
 	lifetime.dispose();
 });
 
-test('activity extends lifetime beyond the original deadline', async context => {
-	context.mock.timers.enable({ apis: ['setTimeout'] });
+test('activity extends lifetime beyond the original deadline', async () => {
 	const response = new EventEmitter();
-	const lifetime = createRequestLifetime(response, new AbortController().signal, 100);
-	for (let index = 0; index < 10; index++) {
-		context.mock.timers.tick(90);
-		assert.equal(lifetime.signal.aborted, false);
+	const lifetime = createRequestLifetime(response, new AbortController().signal, 150);
+	try {
+		// Exercise the native Timeout.refresh implementation.
+		await delay(100);
 		lifetime.touch();
-	}
-	context.mock.timers.tick(101);
-	assert.equal(lifetime.signal.reason.name, 'TimeoutError');
-	assert.equal(response.listenerCount('close'), 0);
+		await delay(100);
+		assert.equal(lifetime.signal.aborted, false);
+		await delay(100);
+		assert.equal(lifetime.signal.reason.name, 'TimeoutError');
+		assert.equal(response.listenerCount('close'), 0);
+	} finally { lifetime.dispose(); }
 });
 
 test('client disconnect and parent cancellation abort upstream; disposal clears timer', context => {
@@ -450,8 +506,9 @@ test('reasoning state stays isolated across choices, output boundaries and concu
 
 test('upstream reasoning IDs and signatures are preserved and continued on later text', async () => {
 	for (const field of ['cot_id', 'signature', 'reasoning_opaque']) {
+		const secondary = field === 'reasoning_opaque' ? { cot_id: 'other-id', signature: 'other-signature' } : {};
 		const events = [
-			{ choices: [{ delta: { [field]: 'upstream-id', reasoning: 'plan ' } }] },
+			{ choices: [{ delta: { ...secondary, [field]: 'upstream-id', reasoning: 'plan ' } }] },
 			{ choices: [{ delta: { reasoning: 'continued' } }] },
 			{ choices: [{ delta: { [field]: 'next-id', reasoning: 'next' } }] },
 			{ choices: [{ delta: { content: 'answer' }, finish_reason: 'stop' }] }
@@ -673,6 +730,24 @@ test('shared SSE decoding parses each event once and preserves usage and mixed r
 	assert.ok(Buffer.concat(output).toString().endsWith('data: [DONE]\n\n'));
 });
 
+test('unchanged SSE events are written together without waiting for another upstream chunk', { timeout: 5000 }, async () => {
+	const next = Buffer.from('data: {"choices":[] }\r\n\r\n');
+	const first = Buffer.from(next.toString().repeat(32));
+	let upstream;
+	const body = new ReadableStream({ start(controller) { upstream = controller; controller.enqueue(first); } });
+	let onFirstWrite;
+	const firstWrite = new Promise(resolve => { onFirstWrite = resolve; });
+	const writes = [];
+	const sink = new Writable({ write(chunk, _, callback) { writes.push(chunk); onFirstWrite(); callback(); } });
+	const forwarding = forwardBody(body, sink, { signal: AbortSignal.timeout(2500), touch() {} }, () => {}, true);
+	await Promise.race([firstWrite, forwarding]);
+	assert.deepEqual(writes, [first]);
+	upstream.enqueue(next);
+	upstream.close();
+	await forwarding;
+	assert.deepEqual(writes, [first, next]);
+});
+
 test('shared SSE decoding handles CR-only and multiline data across UTF-8 byte boundaries', async () => {
 	const { createUsageParser } = require('../stats');
 	for (const newline of ['\r', '\r\n', '\n']) {
@@ -745,6 +820,86 @@ test('normalization preserves ordinary, oversized, malformed and incomplete even
 	const sink = new Writable({ write(chunk, encoding, callback) { output.push(Buffer.from(chunk)); callback(); } });
 	await forwardBody(body, sink, { signal: new AbortController().signal, touch() {} }, () => {}, true);
 	assert.deepEqual(Buffer.concat(output), input);
+});
+
+test('fragment batches preserve complete, oversized and unfinished events across CRLF splits', async () => {
+	const { Readable } = require('node:stream');
+	const { createUsageParser } = require('../stats');
+	const valid = Buffer.from('data: ' + JSON.stringify({ choices: [{ delta: { content: '正文'.repeat(90) } }] }) + '\r\n\r\n');
+	const prefix = Buffer.from('data: ' + 'a'.repeat(550));
+	const overflow = Buffer.alloc(1024 * 1024, 97);
+	const tail = Buffer.from('\n\ndata: {"usage":\r\ndata: {"completion_tokens":9}}');
+	function* fragments() {
+		for (const frame of [valid, prefix]) for (let i = 0; i < frame.length; i++) yield frame.subarray(i, i + 1);
+		yield overflow;
+		yield tail;
+	}
+	const state = {};
+	const parser = createUsageParser('text/event-stream', state);
+	const output = [];
+	const sink = new Writable({ write(chunk, _, done) { output.push(chunk); done(); } });
+	await forwardBody(Readable.from(fragments(), { objectMode: false }), sink,
+		{ signal: new AbortController().signal, touch() {} }, () => {}, true, parser.consumeEvent);
+	parser.finish();
+	assert.deepEqual(Buffer.concat(output), Buffer.concat([valid, prefix, overflow, tail]));
+	assert.equal(parser.formatting.contentChunks, 1);
+	assert.equal(parser.formatting.droppedEvents, 1);
+	assert.equal(parser.formatting.invalidEvents, 0);
+	assert.equal(state.tokensOut, 9);
+});
+
+test('SSE heartbeat waits for downstream drain and a complete oversized event', async () => {
+	const nextTurn = require('node:timers/promises').setImmediate;
+	const writes = [];
+	let upstream, releaseWrite;
+	const body = new ReadableStream({ start(controller) { upstream = controller; } });
+	const sink = new Writable({ highWaterMark: 1, write(chunk, encoding, callback) {
+		writes.push(chunk);
+		if (writes.length === 1) releaseWrite = callback;
+		else callback();
+	} });
+	const parent = new AbortController();
+	const lifetime = createRequestLifetime(sink, parent.signal);
+	const completion = forwardBody(body, sink, lifetime, () => {}, true, undefined, {
+		writeHead: () => { sink.headersSent = true; }, heartbeatMs: 25
+	});
+	void completion.catch(() => {});
+	try {
+		upstream.enqueue(Buffer.from('data: first\n\n'));
+		await nextTurn();
+		assert.equal(sink.writableNeedDrain, true);
+		await delay(70);
+		assert.equal(sink.writableLength, writes[0].length);
+		releaseWrite(); releaseWrite = undefined;
+
+		const oversized = Buffer.from('data: ' + 'x'.repeat(1024 * 1024 + 1));
+		upstream.enqueue(oversized);
+		await delay(70);
+		assert.equal(writes.length, 2);
+		assert.deepEqual(writes[1], oversized);
+		upstream.enqueue(Buffer.from('\n\n'));
+		await delay(70);
+		assert.equal(writes[2].toString(), '\n\n');
+		assert.equal(writes[3].toString(), ': keep-alive\n\n');
+		upstream.close();
+		await completion;
+	} finally {
+		parent.abort(); releaseWrite?.(); lifetime.dispose();
+		await completion.catch(() => {});
+	}
+});
+
+test('SSE heartbeats do not extend the upstream idle timeout', async () => {
+	let pulses = 0;
+	const body = new ReadableStream({});
+	const sink = new Writable({ write(chunk, encoding, callback) { pulses++; callback(); } });
+	const lifetime = createRequestLifetime(sink, new AbortController().signal, 100);
+	const completion = forwardBody(body, sink, lifetime, () => assert.fail('no upstream bytes'), true, undefined, {
+		writeHead: () => { sink.headersSent = true; }, heartbeatMs: 25
+	});
+	await Promise.all([assert.rejects(completion, { name: 'AbortError' }), delay(150)]);
+	assert.equal(lifetime.signal.reason.name, 'TimeoutError');
+	assert.ok(pulses > 0);
 });
 
 test('upstream failures reject instead of becoming successful truncated responses', async () => {

@@ -257,9 +257,6 @@ function dashboardHtml(initialState = null) {
             <button class="action-tile" data-command="models" title="添加或删除 Copilot 模型">
                 <span class="action-icon">±</span><span class="action-copy"><strong>Copilot 模型</strong><small>添加 / 删除</small></span>
             </button>
-            <button class="action-tile" data-command="mcp" title="添加 Qwen Image 2.1 绘画 MCP 服务器" aria-label="添加绘画 MCP 服务器">
-                <span class="action-icon" aria-hidden="true">M</span><span class="action-copy"><strong>添加绘画 MCP</strong><small>Qwen Image 2.1</small></span>
-            </button>
             <button class="action-tile primary" data-command="connect">
                 <span class="action-icon">+</span><span class="action-copy"><strong id="connect-label">连接 GENAI</strong><small>登录并启动桥接</small></span>
             </button>
@@ -391,7 +388,8 @@ function dashboardHtml(initialState = null) {
             const legacyShared = shared && data.sharedControl !== 1;
             const busy = mode === 'authenticating' || mode === 'connecting';
             const active = data.active ?? (isConnected || busy || Boolean(data.connectedAt));
-            const recoverable = !busy && ['error', 'retrying', 'needs-login'].includes(data.keepalive?.state);
+            const duoUnavailable = data.keepalive?.reason === 'duo-unavailable';
+            const recoverable = !busy && (duoUnavailable || ['error', 'retrying', 'needs-login'].includes(data.keepalive?.state));
             const pending = Array.isArray(data.pendingActions) ? data.pendingActions : [];
             const exclusivePending = pending.some(command => ['connect', 'diagnose', 'credentials', 'clear'].includes(command));
             for (const button of buttons) {
@@ -443,9 +441,17 @@ function dashboardHtml(initialState = null) {
             const keepalive = data.keepalive || {};
             const expiring = keepalive.expiresAt && keepalive.expiresAt - Date.now() <= 60000;
             const phases = { 'checking-session': '正在验证保存的会话', 'opening-browser': '正在启动 Edge', 'webui-entry': '正在打开 GENAI 登录页', credentials: '正在提交 UMPASS 登录',
-                mfa: '等待手机 MFA 确认', umpass: '等待 UMPASS 验证', redirect: '等待身份认证跳转', callback: '正在验证 GENAI 会话' };
+                mfa: '等待 Duo 验证并返回 GENAI', umpass: '等待 UMPASS 验证', redirect: '等待身份认证跳转', callback: '正在验证 GENAI 会话' };
             const health = mode === 'authenticating' ? phases[data.loginPhase] || '正在验证登录' :
+                mode === 'connecting' ? '正在准备会话' :
+                duoUnavailable ? (keepalive.state === 'checking' ? 'Duo 连接失败，正在复查会话' :
+                    keepalive.nextCheckAt ? 'Duo 连接失败，将自动复查会话' : 'Duo 连接失败，网络恢复后请重新连接') :
                 keepalive.state === 'needs-login' ? '验证未完成，请重新连接' :
+                keepalive.reason === 'upstream-session-valid' ? '会话有效，可重试模型请求' :
+                keepalive.reason === 'upstream-unavailable' ? (keepalive.state === 'checking' ? '正在检查上游连接' :
+                    '上游暂不可用' + (keepalive.nextCheckAt ? '，' + formatClock(keepalive.nextCheckAt) + ' 自动复查' : '')) :
+                keepalive.reason === 'auth-retry-probe' ? (keepalive.state === 'checking' ? '正在重新检查会话' :
+                    '验证暂时失败' + (keepalive.nextCheckAt ? '，' + formatClock(keepalive.nextCheckAt) + ' 自动复查' : '')) :
                 keepalive.state === 'retrying' ? '重登暂时失败' + (keepalive.nextCheckAt ? '，' + formatClock(keepalive.nextCheckAt) + ' 自动重试' : '，等待自动重试') :
                 keepalive.state === 'error' && keepalive.reason === 'session-check-timeout' ? '会话检查超时，连接可重试' :
                 keepalive.state === 'error' ? '保活暂时失败' + (keepalive.nextCheckAt ? '，' + formatClock(keepalive.nextCheckAt) + ' 重试' : '，等待重试') :

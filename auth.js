@@ -1,19 +1,64 @@
-const { Cookie, CookieJar } = require('tough-cookie');
+const { Cookie, CookieJar, MemoryCookieStore } = require('tough-cookie');
 const ORIGIN = 'https://chat.genai.um.edu.mo';
 const HOSTS = new Set(['chat.genai.um.edu.mo', 'login.um.edu.mo', 'websso.um.edu.mo']);
 const sessionWrites = new WeakMap();
 
-function createKeepaliveSchedule(session, now = Date.now) {
-    let lastActivityAt = now(), lastCheckAt = now(), failures = 0, retryAt, cooldownAt = 0, activityVersion = 0;
+class VersionedCookieStore extends MemoryCookieStore {
+    revision = {};
+
+    // updateCookie also uses putCookie. Reads only change lastAccessed unless they remove an expired cookie.
+    putCookie(...args) {
+        this.revision = {};
+        return super.putCookie(...args);
+    }
+
+    removeCookie(...args) {
+        this.revision = {};
+        return super.removeCookie(...args);
+    }
+
+    removeCookies(...args) {
+        this.revision = {};
+        return super.removeCookies(...args);
+    }
+
+    removeAllCookies(...args) {
+        this.revision = {};
+        return super.removeAllCookies(...args);
+    }
+}
+
+function cookieRevision(jar) {
+    return jar.store instanceof VersionedCookieStore ? jar.store.revision : undefined;
+}
+
+function retryAfterMilliseconds(headers, now = Date.now()) {
+    const value = headers.get('retry-after');
+    const valueMs = headers.get('retry-after-ms');
+    let delay = 0;
+    if (value) delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+    const milliseconds = valueMs && /^\d+$/.test(valueMs) ? Number(valueMs) : 0;
+    // Retain the advertised deadline up to the largest representable Date.
+    return Math.min(8.64e15 - now, Math.max(0, Number.isNaN(delay) ? 0 : delay, milliseconds));
+}
+
+function createKeepaliveSchedule(session, now = Date.now, cooldown = { until: 0 }) {
+    const healthyIdleMs = 120000;
+    let lastActivityAt = now(), lastCheckAt = now(), failures = 0, retryAt, activityVersion = 0;
+    let lastVerifiedProbeAt = -Infinity;
+    const defer = retryAfterMs => {
+        if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) cooldown.until = Math.max(cooldown.until, now() + retryAfterMs);
+    };
     const snapshot = () => {
         const current = now();
         const expiresAt = session.expiresAt?.() ?? null;
-        let nextCheckAt = retryAt ?? Math.min(lastActivityAt + 120000, lastCheckAt + 300000);
-        if (expiresAt !== null && retryAt === undefined) {
+        let nextCheckAt = retryAt ?? Math.min(lastActivityAt + healthyIdleMs, lastCheckAt + 300000);
+        // A successful check at or after this deadline resolves the expiry hint.
+        if (expiresAt !== null && expiresAt > lastCheckAt && retryAt === undefined) {
             const deadline = expiresAt - 60000 > lastCheckAt ? expiresAt - 60000 : expiresAt;
             nextCheckAt = Math.min(nextCheckAt, Math.max(lastCheckAt + 30000, deadline));
         }
-        return { nextCheckAt: Math.max(current, nextCheckAt, cooldownAt), expiresAt, lastActivityAt, activityVersion,
+        return { nextCheckAt: Math.max(current, nextCheckAt, cooldown.until), expiresAt, lastActivityAt, activityVersion, cooldownAt: cooldown.until,
             expiring: expiresAt !== null && expiresAt - current <= 60000 };
     };
     return {
@@ -21,15 +66,30 @@ function createKeepaliveSchedule(session, now = Date.now) {
             lastActivityAt = now();
             if (authenticated) { activityVersion++; failures = 0; retryAt = undefined; }
         },
-        checked() { lastCheckAt = now(); lastActivityAt = now(); failures = 0; retryAt = undefined; cooldownAt = 0; },
-        failed(retryAfterMs = 0) {
-            failures++;
+        checked(verifiedProbe = false) {
+            lastCheckAt = now(); lastActivityAt = lastCheckAt; failures = 0; retryAt = undefined;
+            lastVerifiedProbeAt = verifiedProbe ? lastCheckAt : -Infinity;
+            if (cooldown.until <= lastCheckAt) cooldown.until = 0;
+        },
+        defer,
+        expedite(notBefore) {
+            const current = now();
+            if (current < lastVerifiedProbeAt + healthyIdleMs) return false;
+            retryAt ??= Math.min(snapshot().nextCheckAt, Math.max(current, notBefore));
+            return true;
+        },
+        failed(retryAfterMs = 0, fast = false) {
             lastCheckAt = now();
-            const delay = Math.min(30000 * 2 ** Math.min(failures - 1, 4), 300000);
-            cooldownAt = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? now() + retryAfterMs : 0;
-            retryAt = now() + Math.max(delay, Number.isFinite(retryAfterMs) ? retryAfterMs : 0);
+            lastVerifiedProbeAt = -Infinity;
+            const baseDelay = fast ? 1000 : 30000;
+            const delay = Math.min(baseDelay * 2 ** Math.min(failures++, 9), 300000);
+            defer(retryAfterMs);
+            retryAt = now() + delay;
         },
         lastActivityAt: () => lastActivityAt,
+        activityVersion: () => activityVersion,
+        retryAt: () => retryAt,
+        cooldownAt: () => cooldown.until,
         snapshot
     };
 }
@@ -39,33 +99,43 @@ function createSessionPersistence(session, secrets, isCurrent, onState = () => {
         const value = { ...cookie }; delete value.lastAccessed; return value;
     }) });
     let saved = initiallySaved ? fingerprint(session.jar.toJSON()) : undefined;
+    let savedRevision = initiallySaved ? cookieRevision(session.jar) : undefined;
     let requested, pending;
     const save = () => {
         if (!isCurrent()) return Promise.resolve(false);
-        const snapshot = session.jar.toJSON();
+        const jar = session.jar;
+        const revision = cookieRevision(jar);
+        if (revision && revision === savedRevision && !pending) return Promise.resolve(true);
+        const snapshot = jar.toJSON();
         const nextFingerprint = fingerprint(snapshot);
-        if (nextFingerprint === saved && !pending) return Promise.resolve(true);
-        const next = { fingerprint: nextFingerprint, value: JSON.stringify(snapshot) };
-        requested = next;
+        if (nextFingerprint === saved && !pending) {
+            savedRevision = revision;
+            return Promise.resolve(true);
+        }
+        requested = { fingerprint: nextFingerprint, value: JSON.stringify(snapshot), revision };
         if (pending) return pending;
         const previous = sessionWrites.get(secrets) || Promise.resolve();
         pending = previous.catch(() => {}).then(async () => {
-            while (requested && isCurrent()) {
-                const value = requested; requested = undefined;
-                if (value.fingerprint === saved) continue;
-                try {
+            try {
+                while (requested && isCurrent()) {
+                    const value = requested; requested = undefined;
+                    if (value.fingerprint === saved) {
+                        savedRevision = value.revision;
+                        continue;
+                    }
                     await secrets.store('session', value.value);
                     if (!isCurrent()) return false;
                     saved = value.fingerprint;
+                    savedRevision = value.revision;
                     onState('saved');
-                } catch {
-                    requested = undefined;
-                    if (isCurrent()) onState('error');
-                    return false;
                 }
-            }
-            return isCurrent();
-        }).finally(() => { pending = undefined; });
+                return isCurrent();
+            } catch {
+                requested = undefined;
+                if (isCurrent()) onState('error');
+                return false;
+            } finally { pending = undefined; } // Later changes must start a new writer as soon as this one drains.
+        });
         sessionWrites.set(secrets, pending);
         return pending;
     };
@@ -73,7 +143,11 @@ function createSessionPersistence(session, secrets, isCurrent, onState = () => {
 }
 
 class Session {
-    constructor(saved, trace = () => {}) { this.jar = saved ? CookieJar.fromJSON(saved) : new CookieJar(); this.trace = trace; }
+    constructor(saved, trace = () => {}) {
+        const store = new VersionedCookieStore();
+        this.jar = saved ? CookieJar.fromJSON(saved, store) : new CookieJar(store);
+        this.trace = trace;
+    }
     expiresAt() {
         const token = this.jar.getCookiesSync(ORIGIN, { expire: false }).find(cookie => cookie.key === 'token');
         if (!token) return null;
@@ -90,28 +164,29 @@ class Session {
         return deadlines.length ? Math.min(...deadlines) : null;
     }
     async request(url, options = {}) {
+        const jar = this.jar;
         let current = new URL(url);
         let method = options.method || 'GET';
         let body = options.body;
         for (let count = 0; count < 20; count++) {
-            if (current.protocol !== 'https:' || !HOSTS.has(current.hostname)) throw new Error('Untrusted authentication destination');
-            const headers = { ...options.headers, Cookie: await this.jar.getCookieString(current.href) };
+            if (current.protocol !== 'https:' || !HOSTS.has(current.host)) throw new Error('Untrusted authentication destination');
+            const headers = { ...options.headers, Cookie: await jar.getCookieString(current.href) };
             this.trace(`HTTP ${method} ${current.hostname}`);
             let response;
             try {
                 response = await (options.fetch || fetch)(current, { method, body, headers, redirect: 'manual', signal: options.signal || AbortSignal.timeout(120000), ...(options.dispatcher ? { dispatcher: options.dispatcher } : {}) });
             } catch (error) {
-                const code = error.cause?.code || error.name;
+                const code = error.cause?.code || (typeof error.code === 'string' ? error.code : error.name);
                 this.trace(`Transport failure: ${/^[A-Za-z0-9_]+$/.test(code) ? code : 'UNKNOWN'}`);
                 throw error;
             }
             this.trace(`HTTP status ${response.status}`);
             const setCookies = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
-            for (const cookie of setCookies) await this.jar.setCookie(cookie, current.href);
+            for (const cookie of setCookies) await jar.setCookie(cookie, current.href);
             const location = response.headers.get('location');
             if (![301, 302, 303, 307, 308].includes(response.status) || !location) return response;
             const next = new URL(location, current);
-            if (options.checkSession && next.protocol === 'https:' && HOSTS.has(next.hostname) &&
+            if (options.checkSession && next.protocol === 'https:' && HOSTS.has(next.host) &&
                 (next.origin !== ORIGIN || /^\/(?:auth|oauth\/oidc\/login)\/?$/.test(next.pathname))) return response;
             await response.body?.cancel();
             if (response.status === 303 || ([301, 302].includes(response.status) && method === 'POST')) { method = 'GET'; body = undefined; }
@@ -128,19 +203,13 @@ class Session {
         if (response.status === 401) return false;
         if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.get('location')) {
             const next = new URL(response.headers.get('location'), response.url || ORIGIN);
-            if (next.protocol === 'https:' && HOSTS.has(next.hostname) &&
+            if (next.protocol === 'https:' && HOSTS.has(next.host) &&
                 (next.origin !== ORIGIN || /^\/(?:auth|oauth\/oidc\/login)\/?$/.test(next.pathname))) return false;
         }
         if (response.ok && contentType.includes('text/html') && response.url &&
             ['login.um.edu.mo', 'websso.um.edu.mo'].includes(new URL(response.url).hostname)) return false;
         throw Object.assign(new Error('Session check temporarily unavailable'), {
-            code: 'SESSION_UNAVAILABLE', status: response.status,
-            retryAfterMs: (() => {
-                const value = response.headers.get('retry-after');
-                if (!value) return 0;
-                const milliseconds = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-                return Number.isFinite(milliseconds) ? Math.min(Math.max(0, milliseconds), 86400000) : 0;
-            })()
+            code: 'SESSION_UNAVAILABLE', status: response.status, retryAfterMs: retryAfterMilliseconds(response.headers)
         });
     }
 }
@@ -185,4 +254,4 @@ async function login(session, credentials, signal, trace = () => {}) {
     }
     throw new Error('Authentication step limit exceeded');
 }
-module.exports = { Cookie, Session, createKeepaliveSchedule, createSessionPersistence, forms, ORIGIN, login };
+module.exports = { Cookie, Session, createKeepaliveSchedule, createSessionPersistence, retryAfterMilliseconds, forms, ORIGIN, login };

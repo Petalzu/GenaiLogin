@@ -1,6 +1,38 @@
 # Change Log
 
-## [Unreleased]
+## [0.0.31-beta] - 2026-12-03
+
+- Keep the last verified connection visible through brief shared-status timeouts. Update the sidebar when a keepalive probe has a result, and show connection preparation while the session starts.
+
+- Let one pending model request wait through a 30-second cooldown and reuse scheduled session checks during a confirmed gateway outage for up to five minutes. Local cooldown errors now include the cause and retry delay and distinguish gateway failures from provider rate limits.
+
+## [0.0.30] - 2026-12-01
+
+- Reuse recent session checks during provider outages and back off idle checks from 30 seconds after a failure. Honor server cooldowns across reconnects in the same window and report the effective retry delay to clients.
+
+## [0.0.29] - 2026-11-24
+
+- Keep quiet SSE chat streams open with local heartbeat comments and start upstream TCP keepalive probes sooner. Report early stream failures to the client without replaying generation.
+- After temporary authentication failures, automatically recheck the existing session with backoff and honor Retry-After.
+
+## [0.0.28] - 2026-11-23
+
+- Remove the built-in drawing MCP and its dependencies. Keep the image generation endpoint and compatibility for image chat requests.
+- Forward adjacent unchanged SSE events together. Decode each event once for reasoning and usage, with a fast path for ordinary single-line events.
+- Defer non-streaming JSON decoding until the response fits the 2 MiB inspection budget. Bound the buffers retained by fragmented responses.
+- Probe the active GENAI session promptly after gateway or transport failures. Share recovery across concurrent requests, honor service backoff, and retry authentication quickly after a confirmed session rejection.
+
+## [0.0.27] - 2026-11-20
+
+- Restore the listener after its owner closes during login. An already open window can take over, but requires explicit reconnection instead of repeating MFA.
+- Fix a write-completion race that could drop the latest session or usage update. Close the listener immediately on deactivation and wait for queued usage writes.
+- Enforce the 2 MiB JSON usage-inspection limit in bytes without truncating the response. Avoid repeated reasoning-field scans in SSE and a redundant image decode in chat replies.
+- Use parse5 directly for HTML forms, removing Cheerio from the production dependency tree. Add an offline streaming/usage benchmark and lint all test files.
+
+## [0.0.26] - 2026-11-16
+
+- Prepare the stable Marketplace package from `0.0.26-beta.1`.
+- Include Agents-window startup and shared-bridge handover, cross-window account management, browser-session recovery and reasoning-stream fixes documented in the beta notes below.
 
 ## [0.0.26-beta.1] - 2026-11-05
 

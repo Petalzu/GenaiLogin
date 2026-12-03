@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { createHistory, createHistoryFiles } = require('../stats');
-const { createStats, recordRequest, applyUsage, commitRequest, createUsageParser } = require('../stats');
+const { createHistory, createHistoryFiles, createStats, parseRequestBody, recordRequest, applyUsage,
+	commitRequest, createUsageParser, MAX_JSON_STATS_BODY } = require(process.env.GENAI_STATS_MODULE || '../stats');
 
 function historyFileHarness() {
 	const files = new Map();
@@ -100,6 +100,34 @@ test('large chat requests retain their model and pricing', () => {
 	assert.equal(stats.modelUsage.get(request.model).pricedReports, 1);
 });
 
+test('JSON usage inspection is bounded by UTF-8 bytes, including across chunks', () => {
+	const prefix = Buffer.from('{"text":"');
+	const suffix = Buffer.from('","usage":{"prompt_tokens":17}}');
+	for (const extra of [0, 1]) {
+		const length = MAX_JSON_STATS_BODY - prefix.length - suffix.length + extra;
+		const body = Buffer.concat([prefix, Buffer.from('\u4e2d'.repeat(Math.floor(length / 3)) + 'x'.repeat(length % 3)), suffix]);
+		const request = recordRequest(createStats(0), Buffer.from('{}'));
+		const parser = createUsageParser('application/json', request);
+		for (let i = 0; i < body.length; i += 16384) parser.consume(body.subarray(i, i + 16384));
+		parser.finish();
+		assert.equal(request.hasUsage, extra === 0);
+		assert.equal(request.tokensIn, extra === 0 ? 17 : 0);
+	}
+});
+
+test('fragmented JSON usage survives compaction and a split UTF-8 sequence', () => {
+	const request = recordRequest(createStats(0), Buffer.from('{}'));
+	const parser = createUsageParser('application/json', request);
+	const text = '\u4e2d'.repeat(5000);
+	const wire = Buffer.from(JSON.stringify({ text, usage: { prompt_tokens: 17, completion_tokens: 8 } }));
+	for (let i = 0; i < wire.length; i += 13) parser.consume(wire.subarray(i, i + 13));
+	parser.finish();
+	parser.consume(Buffer.from('{"usage":{"prompt_tokens":99}}'));
+	parser.finish();
+	assert.equal(request.tokensIn, 17);
+	assert.equal(request.tokensOut, 8);
+});
+
 test('DeepSeek 1017 uses the original model rates and peak schedule', () => {
 	for (const [time, expected] of [['2026-10-08T00:00:00Z', 0.6177], ['2026-10-08T02:00:00Z', 1.2354]]) {
 		const stats = createStats(58379);
@@ -129,7 +157,6 @@ test('missing request timestamps use off-peak pricing without a range', () => {
 });
 
 test('preparsed request metadata avoids decoding the body twice including invalid JSON', () => {
-	const { parseRequestBody } = require('../stats');
 	for (const text of ['{"model":"DeepSeek-V4.1-Flash-1017"}', '{}', 'null', '{']) {
 		const body = Buffer.from(text);
 		let decodes = 0;
@@ -210,6 +237,20 @@ test('failed persistence is reported and does not poison later updates', async (
 	assert.equal(errors, 1);
 	assert.equal(updates, 2);
 	assert.equal(history.snapshot().requests, 2);
+});
+
+test('history settled just after a write drains is saved without a later request', async () => {
+	const gate = Promise.withResolvers();
+	const writes = [];
+	const history = createHistory({ get() {}, update(_key, value) { writes.push(value); return gate.promise; } });
+	history.start();
+	await new Promise(resolve => setImmediate(resolve));
+	gate.resolve();
+	await Promise.resolve(); // Resume between the writer draining and external promise finalizers.
+	history.finish({ model: 'sample', hasOutput: true, tokensOut: 7 });
+	await history.flush();
+	assert.equal(writes.at(-1).requests, 1);
+	assert.equal(writes.at(-1).tokensOut, 7);
 });
 
 test('published model rates price cache, flat input and CNY conversion independently', () => {

@@ -3,7 +3,7 @@ const { mkdir, copyFile, rm, readFile, readdir, writeFile } = require('node:fs/p
 const { resolve, dirname } = require('node:path');
 
 async function main() {
-    const modules = ['extension', 'auth', 'auth-forms', 'browser-auth', 'dashboard', 'stats', 'bridge-stream', 'shared-control', 'copilot-config', 'copilot-models', 'upstream', 'image-mcp'];
+    const modules = ['extension', 'auth', 'auth-forms', 'browser-auth', 'dashboard', 'stats', 'bridge-stream', 'shared-control', 'copilot-config', 'copilot-models', 'upstream'];
     const dependencies = new Set();
     await rm(resolve(__dirname, 'dist'), { recursive: true, force: true });
     await mkdir(resolve(__dirname, 'dist'), { recursive: true });
@@ -17,10 +17,7 @@ async function main() {
             format: 'cjs',
             conditions: ['import', 'node'],
             alias: {
-                'jsonc-parser': resolve(dirname(require.resolve('jsonc-parser/package.json')), require('jsonc-parser/package.json').module),
-                ...(name === 'image-mcp' ? { ajv: dirname(require.resolve('ajv/package.json', {
-                    paths: [dirname(require.resolve('@modelcontextprotocol/sdk/server/index.js'))]
-                })) } : {})
+                'jsonc-parser': resolve(dirname(require.resolve('jsonc-parser/package.json')), require('jsonc-parser/package.json').module)
             },
             minify: true,
             legalComments: 'external',

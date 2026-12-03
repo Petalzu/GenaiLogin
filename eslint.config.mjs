@@ -1,7 +1,7 @@
 import globals from "globals";
 
 export default [{
-    files: ["extension.js", "auth.js", "auth-forms.js", "browser-auth.js", "dashboard.js", "stats.js", "bridge-stream.js", "shared-control.js", "copilot-config.js", "copilot-models.js", "upstream.js", "image-mcp.js", "esbuild.cjs", "test/extension.test.js", "test/stats.test.js", "test/agents-window.test.cjs", "test/bridge-stream.test.cjs", "test/local-access.test.cjs", "test/copilot-models.test.cjs", "test/image-mcp.test.cjs", "test/browser-auth.test.cjs", "test/history.test.cjs"],
+    files: ["*.{js,cjs,mjs}", "test/*.{js,cjs}"],
     languageOptions: {
         globals: {
             ...globals.commonjs,
@@ -22,4 +22,7 @@ export default [{
         "constructor-super": "warn",
         "valid-typeof": "warn",
     },
+}, {
+    files: ["test/browser-form.test.cjs"],
+    languageOptions: { globals: globals.browser },
 }];

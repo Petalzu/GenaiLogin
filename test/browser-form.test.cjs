@@ -1,4 +1,4 @@
-const { test } = require('node:test');
+const { test, describe, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
 const { browserLogin } = require(process.env.GENAI_BROWSER_MODULE || '../browser-auth');
@@ -34,14 +34,22 @@ test('headless connection reuses saved cookies and verifies the session through 
         assert.equal(browser.isConnected(), false);
     } finally { await browser.close(); }
 });
-for (const mode of ['identity navigation', 'temporary fetch failure', 'opaque redirect']) test(`${mode} during browser session verification does not abort login`, { timeout: 15000 }, async () => {
-    const browser = await chromium.launch({ channel: 'msedge', headless: true });
+describe('browser session verification', () => {
+    let browser;
+    before(async () => { browser = await chromium.launch({ channel: 'msedge', headless: true, timeout: 20000 }); });
+    after(async () => { await browser?.close(); });
+    for (const mode of ['identity navigation', 'temporary fetch failure', 'opaque redirect']) {
+        test(`${mode} during browser session verification does not abort login`, { timeout: 15000 }, () => verifyNavigation(browser, mode));
+    }
+});
+
+async function verifyNavigation(browser, mode) {
     const session = new Session();
     await session.jar.setCookie('token=stale; Secure; HttpOnly; Path=/', ORIGIN);
     const traces = [];
     let checks = 0;
+    const context = await browser.newContext();
     try {
-        const context = await browser.newContext();
         const page = await context.newPage();
         await context.route('**/*', async route => {
             const url = new URL(route.request().url());
@@ -70,13 +78,13 @@ for (const mode of ['identity navigation', 'temporary fetch failure', 'opaque re
         });
         await browserLogin(session, {}, AbortSignal.timeout(10000), message => traces.push(message),
             { launch: async () => ({ newContext: async () => ({ addCookies: cookies => context.addCookies(cookies),
-                newPage: async () => page, cookies: address => context.cookies(address) }), close: () => browser.close() }) }, false, true, { force: true });
+                newPage: async () => page, cookies: address => context.cookies(address) }), close: () => context.close() }) }, false, true, { force: true });
         assert.equal(checks, 2);
         assert.ok(traces.includes('Browser session verified'));
         assert.ok(!traces.some(message => message.startsWith('Filling verified')));
         assert.equal(await session.jar.getCookieString(ORIGIN), 'token=fresh');
-    } finally { await browser.close(); }
-});
+    } finally { await context.close(); }
+}
 test('ADFS duplicate username fields only fill visible password form', async () => {
     const browser = await chromium.launch({ channel: 'msedge', headless: true });
     try {
@@ -155,11 +163,14 @@ test('unavailable home pages stop after bounded retries without validating a ses
         }
     } finally { await browser.close(); }
 });
-for (const mode of ['button', 'Enter', 'callback unavailable', 'callback timeout', 'Duo device confirmation', 'Duo Chinese device confirmation', 'Duo Chinese link confirmation', 'Duo lookalike host', 'Duo incomplete confirmation']) test(`MFA callback is not bounded by the submit action timeout (${mode})`, async () => {
+for (const mode of ['button', 'Enter', 'callback unavailable', 'callback timeout', 'Duo device confirmation', 'Duo Chinese device confirmation', 'Duo Chinese link confirmation', 'Duo lookalike host', 'Duo incomplete confirmation', 'Duo automatic redirect', 'Duo HTTP 503', 'Duo connection timeout']) test(`MFA callback is not bounded by the submit action timeout (${mode})`, async () => {
     const submitButton = mode !== 'Enter';
     const duo = mode.startsWith('Duo');
     const chinese = mode.startsWith('Duo Chinese');
     const blocked = mode === 'Duo lookalike host' || mode === 'Duo incomplete confirmation';
+    const duoTimeout = mode === 'Duo connection timeout';
+    const duo503 = mode === 'Duo HTTP 503';
+    const directRedirect = mode === 'Duo automatic redirect';
     const duoOrigin = mode === 'Duo lookalike host' ? 'https://api-46ba0059.duosecurity.com.invalid' : 'https://api-46ba0059.duosecurity.com';
     const browser = await chromium.launch({ channel: 'msedge', headless: true });
     let approve;
@@ -195,6 +206,9 @@ for (const mode of ['button', 'Enter', 'callback unavailable', 'callback timeout
                     return route.fulfill({ contentType: 'text/html', body: `<script>location.href="${ORIGIN}/oauth/oidc/callback"</script>` });
                 }
                 if (url.pathname === '/remember') {
+                    if (duoTimeout) return route.abort('timedout');
+                    if (duo503) return route.fulfill({ status: 503, headers: { 'retry-after': '6' }, body: 'unavailable' });
+                    if (directRedirect) return route.fulfill({ contentType: 'text/html', body: `<script>location.href="${ORIGIN}/oauth/oidc/callback"</script>` });
                     const rememberText = chinese ? '\u662f\uff0c\u8fd9\u662f\u6211\u7684\u8bbe\u5907' : 'Yes, this is my device';
                     const declineText = chinese ? '\u4e0d\u662f\uff0c\u5176\u4ed6\u4eba\u4f1a\u4f7f\u7528\u6b64\u8bbe\u5907' : 'No, other people use this device';
                     const remember = `<button onclick="location.href='/trust'">${rememberText}</button>`;
@@ -225,12 +239,19 @@ for (const mode of ['button', 'Enter', 'callback unavailable', 'callback timeout
         });
         if (mode === 'callback unavailable') await assert.rejects(login, { code: 'SESSION_UNAVAILABLE', status: 503, retryAuthentication: false });
         else if (mode === 'callback timeout') await assert.rejects(login, { name: 'Error', code: 'SESSION_CHECK_TIMEOUT', retryAuthentication: false });
-        else if (blocked) await assert.rejects(login, { name: 'AbortError' });
+        else if (duoTimeout || duo503) {
+            await assert.rejects(login, { code: 'DUO_UNAVAILABLE', retryAuthentication: false,
+                ...(duo503 ? { status: 503, retryAfterMs: 6000 } : {}) });
+            assert.ok(traces.some(line => line.includes(duo503 ? 'route=other status=503' : 'route=other code=ERR_TIMED_OUT')));
+            assert.ok(traces.includes('Browser login failed: phase=duo-navigation code=DUO_UNAVAILABLE'));
+            assert.equal(browser.isConnected(), false);
+        } else if (blocked) await assert.rejects(login, { name: 'AbortError' });
         else await login;
         assert.equal(submissions, 1);
-        assert.equal(remembered, duo && !blocked ? 1 : 0);
-        assert.equal(traces.includes('Duo device confirmation detected; remembering this device'), duo && !blocked);
-        assert.equal(traces.includes('Browser session verified'), !blocked && !mode.startsWith('callback '));
+        const expectsRemember = duo && !blocked && !directRedirect && !duoTimeout && !duo503;
+        assert.equal(remembered, expectsRemember ? 1 : 0);
+        assert.equal(traces.includes('Duo device confirmation detected; remembering this device'), expectsRemember);
+        assert.equal(traces.includes('Browser session verified'), !blocked && !duoTimeout && !duo503 && !mode.startsWith('callback '));
     } finally { approve(); await browser.close(); }
 });
 
@@ -324,11 +345,12 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
             assert.equal(await page.locator('[data-command="disconnect"]').isEnabled(), true);
             assert.equal(await page.locator('[data-command="connect"]').isEnabled(), true);
             assert.equal(await page.locator('[data-command="credentials"]').isEnabled(), true);
-            assert.equal(await page.locator('[data-command="mcp"]').isEnabled(), true);
-            const drawingLabel = page.locator('[data-command="mcp"] strong');
-            assert.equal(await drawingLabel.textContent(), '添加绘画 MCP');
-            assert.equal(await drawingLabel.evaluate(element => element.scrollWidth <= element.clientWidth), true);
+            assert.equal(await page.locator('[data-command="mcp"]').count(), 0);
             assert.equal(await page.locator('#port-badge').textContent(), ':58379');
+            await render({ ...base, connection: 'connecting', status: 'Connecting', active: true, listening: true });
+            assert.equal(await page.locator('#status-text').textContent(), '正在连接');
+            assert.equal(await page.locator('#keepalive-text').textContent(), '正在准备会话');
+            assert.equal(await page.locator('[data-command="connect"]').isEnabled(), false);
             await render({ ...base, connection: 'error', status: 'Session check timed out; retry available', active: false, listening: true,
                 keepalive: { state: 'error', reason: 'session-check-timeout', lastCheckAt: Date.now() } });
             assert.equal(await page.locator('#keepalive-text').textContent(), '会话检查超时，连接可重试');
@@ -337,7 +359,7 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
             await render({ ...base, connection: 'authenticating', status: 'Authenticating', active: true,
                 listening: true, loginPhase: 'mfa', pendingActions: ['connect'] });
             assert.equal(await page.locator('#status-text').textContent(), '正在登录');
-            assert.equal(await page.locator('#keepalive-text').textContent(), '等待手机 MFA 确认');
+            assert.equal(await page.locator('#keepalive-text').textContent(), '等待 Duo 验证并返回 GENAI');
             assert.equal(await page.locator('[data-command="connect"]').isEnabled(), false);
             assert.equal(await page.locator('[data-command="disconnect"]').isEnabled(), true);
             assert.equal(await page.locator('#port-badge').textContent(), ':58379');
@@ -354,6 +376,14 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
             assert.equal(await page.locator('#status-dot').getAttribute('class'), 'status-dot warning');
             assert.equal(await page.evaluate(() => globalThis.dashboardTimers.size), 1);
             assert.equal(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth), true);
+            await render({ ...base, connection: 'connected', active: true, listening: true,
+                keepalive: { state: 'retrying', reason: 'upstream-unavailable', nextCheckAt: Date.now() + 1000 } });
+            assert.match(await page.locator('#keepalive-text').textContent(), /上游暂不可用.*自动复查/);
+            assert.equal(await page.locator('[data-command="connect"]').isEnabled(), true);
+            await render({ ...base, connection: 'connected', active: true, listening: true,
+                keepalive: { state: 'error', reason: 'upstream-session-valid' } });
+            assert.equal(await page.locator('#keepalive-text').textContent(), '会话有效，可重试模型请求');
+            assert.equal(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth), true);
             await render({ ...base, connection: 'error', status: 'Connection interrupted; retrying', active: true, listening: true,
                 keepalive: { state: 'retrying', nextCheckAt: Date.now() + 60000 } });
             assert.match(await page.locator('#keepalive-text').textContent(), /重登暂时失败.*自动重试/);
@@ -362,6 +392,14 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
                 keepalive: { state: 'needs-login' } });
             assert.equal(await page.locator('#keepalive-text').textContent(), '验证未完成，请重新连接');
             assert.equal(await page.locator('[data-command="connect"]').isEnabled(), true);
+            await render({ ...base, connection: 'error', active: true, listening: true,
+                keepalive: { state: 'needs-login', reason: 'duo-unavailable', nextCheckAt: Date.now() + 10000 } });
+            assert.equal(await page.locator('#keepalive-text').textContent(), 'Duo 连接失败，将自动复查会话');
+            await render({ ...base, connection: 'error', active: true, listening: true,
+                keepalive: { state: 'needs-login', reason: 'duo-unavailable', nextCheckAt: null } });
+            assert.equal(await page.locator('#keepalive-text').textContent(), 'Duo 连接失败，网络恢复后请重新连接');
+            assert.equal(await page.locator('#connect-label').textContent(), '重新连接');
+            assert.equal(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth), true);
             await page.locator('[data-command="connect"]').click();
             assert.equal(await page.evaluate(() => globalThis.dashboardCommands.at(-1)), 'connect');
             await render({ ...base, connection: 'connected', status: 'Connected :58379', active: true, listening: true,
@@ -376,7 +414,7 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
             assert.equal(await page.locator('#status-text').textContent(), '已连接');
             assert.ok(!(await page.locator('#keepalive-text').textContent()).includes('只读'));
             assert.equal(await page.locator('[data-command="connect"]').isEnabled(), false);
-            for (const command of ['diagnose', 'credentials', 'clear', 'models', 'port', 'mcp']) {
+            for (const command of ['diagnose', 'credentials', 'clear', 'models', 'port']) {
                 assert.equal(await page.locator(`[data-command="${command}"]`).isEnabled(), true);
             }
             assert.equal(await page.locator('[data-command="disconnect"]').isEnabled(), true);
@@ -394,7 +432,6 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
                 active: true, listening: true, connectedAt: Date.now() });
             assert.equal(await page.locator('[data-command="disconnect"]').isEnabled(), false);
             assert.equal(await page.locator('[data-command="models"]').isEnabled(), true);
-            assert.equal(await page.locator('[data-command="mcp"]').isEnabled(), true);
             if (process.env.GENAI_DASHBOARD_SCREENSHOTS) {
                 const { join } = require('node:path');
                 const { tmpdir } = require('node:os');
@@ -403,10 +440,6 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
         }
         await render({ ...base, connection: 'disconnected', status: 'Disconnected', active: false });
         assert.equal(await page.evaluate(() => globalThis.dashboardTimers.size), 0);
-        await page.locator('[data-command="mcp"]').click();
-        assert.equal(await page.evaluate(() => globalThis.dashboardCommands.at(-1)), 'mcp');
-        await render({ ...base, connection: 'disconnected', status: 'Disconnected', active: false, pendingActions: ['mcp'] });
-        assert.equal(await page.locator('[data-command="mcp"]').isEnabled(), false);
         await render({ ...base, connection: 'disconnected', status: 'Disconnected', active: false });
         await page.locator('[data-command="connect"]').click();
         assert.equal(await page.evaluate(() => globalThis.dashboardCommands.at(-1)), 'connect');

@@ -48,7 +48,14 @@ class DashboardProvider {
 	}
 
 	refresh() {
-		if (this.view?.visible) this.view.webview.postMessage({ type: 'state', data: this.getState() });
+		const view = this.view;
+		if (!view?.visible || this.refreshView === view) return;
+		this.refreshView = view;
+		queueMicrotask(() => {
+			if (this.refreshView !== view) return;
+			this.refreshView = undefined;
+			if (this.view === view && view.visible) view.webview.postMessage({ type: 'state', data: this.getState() });
+		});
 	}
 
 	dispose() {
@@ -56,6 +63,7 @@ class DashboardProvider {
 		this.visibilitySubscription?.dispose();
 		this.messageSubscription?.dispose();
 		this.disposeSubscription?.dispose();
+		this.refreshView = undefined;
 		this.view = undefined;
 	}
 }
@@ -63,8 +71,8 @@ class DashboardProvider {
 // The platform answers image generation with its internal file descriptors
 // ([{ id, url, name, content_type }]); OpenAI Images clients expect the decoded
 // bytes inline, so the proxy downloads each platform file and re-wraps it as
-// data[].b64_json.
-async function convertImageResponse(payload, downloadImage) {
+// data[].b64_json, or a Markdown data URL for image chat.
+async function convertImageResponse(payload, downloadImage, format = bytes => ({ b64_json: bytes.toString('base64') })) {
 	const entries = Array.isArray(payload) ? payload : [];
 	if (entries.length > 6) throw new Error('Too many generated images');
 	const data = [];
@@ -72,9 +80,10 @@ async function convertImageResponse(payload, downloadImage) {
 	for (const entry of entries) {
 		if (!entry || typeof entry.url !== 'string' || !entry.url.trim()) throw new Error('Invalid image file reference');
 		const bytes = await downloadImage(entry.url, remaining);
-		if (!detectImageMimeType(bytes)) throw new Error('Unsupported image file format');
+		const mime = detectImageMimeType(bytes);
+		if (!mime) throw new Error('Unsupported image file format');
 		remaining -= bytes.length;
-		data.push({ b64_json: bytes.toString('base64') });
+		data.push(format(bytes, mime));
 	}
 	return data;
 }
@@ -160,21 +169,29 @@ function activate(context) {
 	let server, listenerController, listenerReady = false, listenerStartPromise, requestHandler, connectPromise;
 	let connectionVersion = 0, automaticLoginBlocked = false;
 	let automaticRetryAt = 0, automaticFailures = 0;
+	// A server-requested pause belongs to the listener, including transitions back to standby.
+	const sessionCooldown = { until: 0 };
 	let active, authentication, keepaliveTimer, keepaliveOwner, reconnectActive, diagnosticActive = false;
 	let state = 'Disconnected';
 	let connection = 'disconnected', loginPhase;
 	const pendingActions = new Map();
 	let dashboard;
-	let sharedState, syncInFlight, syncDisposed = false;
+	const sharedStatusPollMs = 2000;
+	const sharedStatusTimeoutMs = 1500;
+	const sharedStatusGraceMs = 5000; // Covers one missed poll plus its response deadline.
+	let sharedState, sharedStateFreshness, syncInFlight, syncDisposed = false;
 	const syncController = new AbortController();
 	let syncTimer;
 	let keepaliveInfo = { state: 'idle', lastCheckAt: null };
 	let sessionPersistence, sessionPersistenceInfo = 'idle';
 	const configuredPort = vscode.workspace.getConfiguration('genai-login').get('port', 58379);
 	const stats = { port: Number.isInteger(configuredPort) && configuredPort >= 1024 && configuredPort <= 65535 ? configuredPort : 58379, connectedAt: null };
-	const getStats = () => { if (!stats.models) Object.assign(stats, require('./stats').createStats(stats.port)); return stats; };
+	const getStats = () => {
+		if (!stats.models) Object.assign(stats, require('./stats').createStats(stats.port), { connectedAt: stats.connectedAt });
+		return stats;
+	};
 	const sharedControl = require('./shared-control').createSharedControl(context.globalStorageUri?.fsPath, stats.port);
-	let controlState, listenerInstance, resumeSavedSession = false;
+	let controlState, listenerInstance, standbyModelsBody, resumeSavedSession = false;
 	let admission;
 	const getAdmission = () => {
 		if (!admission) {
@@ -191,20 +208,16 @@ function activate(context) {
 		}
 		return admission;
 	};
-	const imageMcpEnabled = () => vscode.workspace.getConfiguration('genai-login').get('imageMcp.enabled', false);
-	const mcpChanges = vscode.lm?.registerMcpServerDefinitionProvider ? new vscode.EventEmitter() : undefined;
-	if (mcpChanges) {
-		context.subscriptions.push(mcpChanges, vscode.lm.registerMcpServerDefinitionProvider('genai-login.drawing', {
-			onDidChangeMcpServerDefinitions: mcpChanges.event,
-			provideMcpServerDefinitions: () => imageMcpEnabled() ? [new vscode.McpHttpServerDefinition(
-				'GENAI / Qwen Image 2.1', vscode.Uri.parse(`http://127.0.0.1:${stats.port}/mcp`),
-				{ Authorization: 'Bearer local-browser-session' }, '1.0.0')] : []
-		}), vscode.workspace.onDidChangeConfiguration(event => {
-			if (event.affectsConfiguration('genai-login.imageMcp.enabled')) mcpChanges.fire();
-		}));
-	}
-	let dispatcher;
-	context.subscriptions.push({ dispose: () => { void dispatcher?.destroy().catch(() => {}); } });
+	let upstream;
+	const getUpstream = () => {
+		if (!upstream) {
+			const { Agent, fetch } = require('./upstream');
+			upstream = { fetch, dispatcher: new Agent({
+				connect: { keepAlive: true, keepAliveInitialDelay: 15000 } }) };
+		}
+		return upstream;
+	};
+	context.subscriptions.push({ dispose: () => { void upstream?.dispatcher.destroy().catch(() => {}); } });
 	const status = value => {
 		state = value;
 		connection = value.startsWith('Connected') ? 'connected' : value === 'Authenticating' ? 'authenticating' : value === 'Connecting' ? 'connecting' : value === 'Disconnected' ? 'disconnected' : 'error';
@@ -254,18 +267,23 @@ function activate(context) {
 	const syncSharedState = (allowTakeover = true) => {
 		if (syncDisposed) return Promise.resolve();
 		if (syncInFlight) return syncInFlight;
-		const currentController = syncController;
 		const version = connectionVersion;
+		const previousSnapshot = sharedState;
+		const current = () => version === connectionVersion && !syncDisposed &&
+			!syncController.signal.aborted && sharedState === previousSnapshot;
 		syncInFlight = (async () => {
-			let next;
+			let next, inconclusive = false;
 			try {
 				const previous = controlState;
-				controlState = await sharedControl.read();
-				if (version !== connectionVersion || syncDisposed || currentController.signal.aborted) return;
+				const observed = await sharedControl.read();
+				if (!current() || controlState !== previous) return;
+				controlState = observed;
 				if (controlState.mode === 'configuring') {
 					if (controlState.expiresAt <= Date.now()) {
-						controlState = await sharedControl.update('disconnected', controlState.revision) || await sharedControl.read();
-					} else if (previous?.revision !== controlState.revision && active) returnToStandby();
+						const cleared = await sharedControl.update('disconnected', observed.revision) || await sharedControl.read();
+						if (!current() || controlState !== observed) return;
+						controlState = cleared;
+					} else if (previous?.revision !== controlState.revision && active) { returnToStandby(); return; }
 				}
 				if (controlState.mode === 'disconnected' && previous?.revision !== controlState.revision && (active || listenerReady)) {
 					returnToStandby();
@@ -275,12 +293,14 @@ function activate(context) {
 				if (active || listenerReady) {
 					return;
 				}
+				const revision = controlState.revision;
 				const payload = await require('./shared-control').requestSharedState(stats.port, 'status', {
 					headers: { ...(!dashboard?.view?.visible ? { 'x-genai-status': 'brief' } : {}),
 						'x-genai-trace-instance': sharedTraceInstance || '', 'x-genai-trace-after': String(sharedTraceSequence) },
-					signal: AbortSignal.any([currentController.signal, AbortSignal.timeout(1500)])
+					signal: AbortSignal.any([syncController.signal, AbortSignal.timeout(sharedStatusTimeoutMs)])
 				});
-				if (payload.service === 'genai-login' && payload.version === 1 &&
+				if (!current() || revision !== controlState.revision) return;
+				if (payload?.service === 'genai-login' && payload.version === 1 &&
 					payload.state?.port === stats.port && typeof payload.state.status === 'string' &&
 					Array.isArray(payload.state.models) && payload.state.keepalive) {
 					next = payload.state;
@@ -294,19 +314,23 @@ function activate(context) {
 					}
 				}
 			} catch (error) {
-				if (allowTakeover && version === connectionVersion && !syncDisposed && !currentController.signal.aborted && controlState &&
-					['standby', 'connected', 'disconnected', 'configuring'].includes(controlState.mode) &&
-					(error.cause?.code === 'ECONNREFUSED' || error.code === 'ECONNREFUSED')) {
-					resumeSavedSession = controlState.mode === 'connected' && sharedState?.active === true;
+				const refused = error?.cause?.code === 'ECONNREFUSED' || error?.code === 'ECONNREFUSED';
+				inconclusive = !refused && error?.name !== 'SyntaxError' &&
+					(!Number.isInteger(error?.status) || error.status >= 500);
+				if (allowTakeover && refused && current() && controlState) {
 					try {
 						if (await startListener() && resumeSavedSession && !syncDisposed) await connect(false, true);
 					} catch (failure) { trace(`Shared connection handover failed: code=${transportCode(failure)}`); }
 				}
 			}
-			finally {
-				if (version === connectionVersion && !syncDisposed && !active && !listenerReady && !currentController.signal.aborted) { sharedState = next; dashboard?.refresh(); }
-			}
-		})().finally(() => { if (currentController === syncController) syncInFlight = undefined; });
+			if (!current() || active || listenerReady) return;
+			// Keep the last verified snapshot briefly if the poll could not establish a new state.
+			if (!next && inconclusive && sharedState && sharedStateFreshness &&
+				sharedStateFreshness.revision === controlState?.revision && Date.now() < sharedStateFreshness.expiresAt) return;
+			sharedState = next;
+			sharedStateFreshness = next ? { revision: controlState.revision, expiresAt: Date.now() + sharedStatusGraceMs } : undefined;
+			dashboard?.refresh();
+		})().finally(() => { syncInFlight = undefined; });
 		return syncInFlight;
 	};
 	const setSyncVisible = visible => {
@@ -329,14 +353,25 @@ function activate(context) {
 		return next.revision;
 	};
 	const sendError = (response, code, message, headers = {}) => { response.writeHead(code, { 'content-type': 'application/json', ...headers }); response.end(JSON.stringify({ error: { message } })); };
+	const duoReconnectMessage = 'Could not reach Duo MFA. Restore network access, reconnect in GENAI Login, and wait for Duo to return to GENAI.';
+	const sendLoginRequired = response => sendError(response, 401, keepaliveInfo.reason === 'duo-unavailable' ? duoReconnectMessage :
+		'GENAI verification did not complete; reconnect explicitly before retrying.');
+	const gatewayUnavailable = status => status === 502 || status === 503 || status === 504;
+	const temporaryTransportFailure = code => [
+		'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE',
+		'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'
+	].includes(code);
+	const transientUpstreamFailure = code => code === 'TimeoutError' || temporaryTransportFailure(code);
 	const temporaryAuthenticationFailure = error => error.retryAuthentication !== false &&
-		(error.code === 'SESSION_UNAVAILABLE' && [429, 502, 503, 504].includes(error.status) ||
+		(error.code === 'SESSION_UNAVAILABLE' && (error.status === 429 || gatewayUnavailable(error.status)) ||
 			error.code === 'SESSION_CHECK_TIMEOUT' ||
 			error.retryAuthentication === true && error.name === 'TimeoutError' ||
-		['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
-			'ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED', 'ERR_NETWORK_CHANGED', 'ERR_CONNECTION_TIMED_OUT', 'BROWSER_SESSION_TRANSPORT'].includes(transportCode(error)));
-	const automaticRetryHeaders = () => automaticRetryAt > Date.now() ?
-		{ 'retry-after': String(Math.max(1, Math.ceil((automaticRetryAt - Date.now()) / 1000))) } : {};
+			temporaryTransportFailure(transportCode(error)) ||
+			['ERR_CONNECTION_RESET', 'ERR_CONNECTION_CLOSED', 'ERR_NETWORK_CHANGED', 'ERR_CONNECTION_TIMED_OUT',
+				'BROWSER_SESSION_TRANSPORT'].includes(transportCode(error)));
+	const nextLoginAt = () => Math.max(automaticRetryAt, sessionCooldown.until);
+	const automaticRetryHeaders = () => nextLoginAt() > Date.now() ?
+		{ 'retry-after': String(Math.max(1, Math.ceil((nextLoginAt() - Date.now()) / 1000))) } : {};
 	const rejectLocalRequest = request => {
 		const fetchSite = request.headers['sec-fetch-site'];
 		return request.headers.host !== `127.0.0.1:${stats.port}` ? 'host mismatch' : request.headers.origin ? 'Origin present' : fetchSite !== undefined && fetchSite !== 'none' ? `Fetch Metadata rejected (${['same-origin', 'same-site', 'cross-site'].includes(fetchSite) ? fetchSite : 'unrecognized'})` : request.headers.authorization !== 'Bearer local-browser-session' ? (request.headers.authorization ? 'Authorization mismatch' : 'Authorization missing') : '';
@@ -350,11 +385,13 @@ function activate(context) {
 			listenerController = owner;
 			const instance = require('node:crypto').randomUUID();
 			const candidate = http.createServer((request, response) => {
-				const requestOwner = listenerController;
-				const requestInstance = listenerInstance;
 				void (async () => {
 					const rejected = rejectLocalRequest(request);
 					if (rejected) { trace(`Local request rejected: ${rejected}`); return sendError(response, 403, `Local authenticated clients only: ${rejected}`); }
+					if (!listenerReady) await listenerStartPromise;
+					if (!listenerReady || server !== candidate || response.destroyed) return response.destroy();
+					const requestOwner = listenerController;
+					const requestInstance = listenerInstance;
 					if (request.method === 'GET' && request.url === '/internal/status') {
 						const after = request.headers['x-genai-trace-instance'] === requestInstance ? Number(request.headers['x-genai-trace-after']) || 0 : 0;
 						response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
@@ -402,24 +439,19 @@ function activate(context) {
 						response.writeHead(202, { 'content-type': 'application/json', 'cache-control': 'no-store' });
 						return response.end(JSON.stringify({ service: 'genai-login', version: 1, accepted: true }));
 					}
-					if (request.url === '/mcp') {
-						if (!imageMcpEnabled()) return sendError(response, 404, 'Drawing MCP is disabled');
-						return require('./image-mcp').handleImageMcp(request, response, {
-							port: stats.port, directory: context.globalStorageUri?.fsPath, signal: requestOwner.signal, detectImageMimeType
-						});
-					}
 					const supported = request.method === 'POST' && ['/v1/chat/completions', '/v1/images/generations'].includes(request.url) || request.method === 'GET' && request.url === '/v1/models';
 					if (!supported) return sendError(response, 404, 'Not found');
 					if (configurationInProgress()) return sendError(response, 503, 'GENAI configuration is changing; retry after it completes.', { 'retry-after': '1' });
-					if (automaticLoginBlocked) return sendError(response, 401, 'GENAI verification did not complete; reconnect explicitly before retrying.');
+					if (automaticLoginBlocked) return sendLoginRequired(response);
 					if (!requestHandler && request.method === 'GET' && request.url === '/v1/models') {
-						response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-						return response.end(JSON.stringify({ object: 'list', data: require('./genai-models.json').models.map(model => ({
+						standbyModelsBody ??= Buffer.from(JSON.stringify({ object: 'list', data: require('./genai-models.json').models.map(model => ({
 							id: model.id, object: 'model', created: 0, owned_by: 'genai'
 						})) }));
+						response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+						return response.end(standbyModelsBody);
 					}
-					if (!requestHandler && automaticRetryAt > Date.now()) return sendError(response, 503,
-						'GENAI automatic connection is cooling down after a temporary network or service failure; retry later or reconnect explicitly.', automaticRetryHeaders());
+					if (!requestHandler && nextLoginAt() > Date.now()) return sendError(response, 503,
+						'GENAI connection is cooling down. Retry after the indicated delay.', automaticRetryHeaders());
 					const { MAX_JSON_REQUEST_BODY } = require('./stats');
 					const { createRequestLifetime, waitForSignal } = require('./bridge-stream');
 					const contentLength = request.headers['content-length'];
@@ -433,18 +465,19 @@ function activate(context) {
 					try {
 						permit = await getAdmission().acquire(bodyBudget * 2, queuedLifetime.signal);
 						queuedLifetime.signal.throwIfAborted();
-						if (automaticLoginBlocked) return sendError(response, 401, 'GENAI verification did not complete; reconnect explicitly before retrying.');
-						if (!requestHandler && automaticRetryAt > Date.now()) return sendError(response, 503,
-							'GENAI automatic connection is cooling down after a temporary network or service failure; retry later or reconnect explicitly.', automaticRetryHeaders());
+						if (automaticLoginBlocked) return sendLoginRequired(response);
+						if (!requestHandler && nextLoginAt() > Date.now()) return sendError(response, 503,
+							'GENAI connection is cooling down. Retry after the indicated delay.', automaticRetryHeaders());
 						if (!requestHandler) {
 							try {
 								await waitForSignal(connect(false, true), queuedLifetime.signal);
 								queuedLifetime.signal.throwIfAborted();
 							} catch (error) {
 								if (queuedLifetime.signal.aborted) return;
+								if (automaticLoginBlocked && error.code === 'DUO_UNAVAILABLE') return sendLoginRequired(response);
 								if (!response.destroyed && !response.headersSent) sendError(response, 503, error.code === 'SESSION_CHECK_TIMEOUT' && !automaticLoginBlocked ?
 									'GENAI session check timed out; retry the request. Automatic connection remains enabled.' :
-									`GENAI automatic connection failed (${transportCode(error)}); retry after the cooldown or reconnect explicitly.`, automaticRetryHeaders());
+									`GENAI automatic connection failed (${transportCode(error)}); retry after the cooldown.`, automaticRetryHeaders());
 								return;
 							}
 						}
@@ -479,10 +512,19 @@ function activate(context) {
 			server = candidate;
 			try {
 				await new Promise((resolve, reject) => { candidate.once('error', reject); candidate.listen(stats.port, '127.0.0.1', resolve); });
+				// The old owner could have started MFA after our last poll. Read its final intent under port ownership.
+				const intent = await sharedControl.read();
 				if (owner.signal.aborted || server !== candidate || syncDisposed) { candidate.close(); return false; }
+				controlState = intent;
+				resumeSavedSession = intent.mode === 'connected' && sharedState?.active === true;
 				listenerReady = true;
 				listenerInstance = instance;
 				sharedState = undefined;
+				if (intent.mode === 'connecting') {
+					automaticLoginBlocked = true;
+					keepaliveInfo = { state: 'needs-login', lastCheckAt: Date.now() };
+					status('Authentication required; reconnect');
+				}
 				trace(`Local bridge listener ready on 127.0.0.1:${stats.port}`);
 				dashboard?.refresh();
 				return true;
@@ -536,7 +578,10 @@ function activate(context) {
 		stop(false);
 		previous?.abort();
 	};
-	stopActive = () => { syncDisposed = true; clearInterval(syncTimer); syncController.abort(); stop(); };
+	stopActive = () => {
+		syncDisposed = true; clearInterval(syncTimer); syncController.abort(); stop();
+		return history?.flush();
+	};
 	const credentials = async () => {
 		const target = await configurationTarget();
 		const version = connectionVersion;
@@ -563,7 +608,6 @@ function activate(context) {
 			controlState = intent;
 		}
 		if (!await startListener() || version !== connectionVersion || syncDisposed) return;
-		await getHistory().reload();
 		if (active || sharedState || version !== connectionVersion || syncDisposed) return;
 		const resuming = resumeSavedSession;
 		resumeSavedSession = false;
@@ -595,20 +639,15 @@ function activate(context) {
 		if (!controlState || controller.signal.aborted || syncDisposed) { if (active === controller) stop(); return; }
 		let intentRevision = controlState.revision;
 		status('Connecting');
-		const { createRequestLifetime, waitForSignal, forwardBody, proxyResponseHeaders } = require('./bridge-stream');
-		const { MAX_JSON_REQUEST_BODY, parseRequestBody, recordRequest, commitRequest, createUsageParser } = require('./stats');
-		const { Agent, fetch: upstreamFetch } = require('./upstream');
-		const { Session, createKeepaliveSchedule, createSessionPersistence, ORIGIN } = require('./auth');
-		const { browserLogin: login } = require('./browser-auth');
-		dispatcher ??= new Agent({ headersTimeout: 0, bodyTimeout: 0 });
+		const { Session, createKeepaliveSchedule, createSessionPersistence, retryAfterMilliseconds, ORIGIN } = require('./auth');
 		keepaliveOwner = controller;
-		let keepaliveInFlight = false;
+		let keepaliveInFlight;
 		const account = JSON.parse(stored);
 		let session, savedSession;
 		try { savedSession = await context.secrets.get('session'); session = new Session(savedSession, trace); } catch { savedSession = undefined; trace('Saved cookie jar unavailable; starting fresh'); session = new Session(undefined, trace); }
 		if (controller.signal.aborted) return;
 		const isCurrentConnection = () => keepaliveOwner === controller && active === controller && !controller.signal.aborted;
-		const keepaliveSchedule = createKeepaliveSchedule(session);
+		const keepaliveSchedule = createKeepaliveSchedule(session, Date.now, sessionCooldown);
 		sessionPersistenceInfo = 'idle';
 		const persistence = createSessionPersistence(session, context.secrets, isCurrentConnection, value => {
 			if (value === 'error' && sessionPersistenceInfo !== 'error') trace('Session persistence failed; live requests continue, but reload may require login.');
@@ -617,12 +656,55 @@ function activate(context) {
 		sessionPersistence = persistence;
 		const persist = () => persistence.save();
 		let retainedBrowser, reauthenticationBlocked = false;
-		let authenticationRetryAt = 0, authenticationFailures = 0, sessionVersion = 0;
-		let healthFailures = 0, healthRecoveryAttempted = false;
-		const retryHeaders = () => ({ 'retry-after': String(Math.max(1, Math.ceil((authenticationRetryAt - Date.now()) / 1000))) });
-		const sendAuthenticationError = response => sendError(response, reauthenticationBlocked ? 401 : 503, reauthenticationBlocked ?
-			'Automatic login failed; reconnect after checking credentials or verification.' :
-			'GENAI authentication is recovering; retry after the cooldown.', reauthenticationBlocked ? {} : retryHeaders());
+		// A successful health check alone must not re-arm automatic MFA after Duo failed.
+		let duoLoginFailed = false, requireFreshLogin = false;
+		let authenticationRetryAt = 0, recoveryLoginAllowed = false, sessionVersion = 0;
+		let upstreamRecovery = false, lastProbeAt = -Infinity;
+		const recoveryProbeSpacingMs = 30000;
+		const generationBackoff = new Map();
+		const extendGenerationDeadline = (entry, retryAt, cause) => {
+			if (retryAt > entry.retryAt || (retryAt === entry.retryAt && cause === 'HTTP 429')) {
+				entry.retryAt = retryAt;
+				entry.cause = cause;
+			}
+		};
+		const maxModelWaitMs = 30000;
+		const maxGatewayWaitMs = 300000;
+		let gatewayOutage, previousProbeUnavailable = false;
+		const releaseGatewayWaiters = () => {
+			previousProbeUnavailable = false;
+			gatewayOutage?.abort();
+			gatewayOutage = undefined;
+		};
+		const publishSession = () => {
+			const revision = intentRevision;
+			void persist().then(async saved => {
+				if (!saved || !isCurrentConnection() || intentRevision !== revision) return;
+				const next = await sharedControl.update('connected', revision);
+				if (next && isCurrentConnection() && intentRevision === revision) { controlState = next; intentRevision = next.revision; }
+			}).catch(error => trace(`Shared session readiness unavailable: code=${transportCode(error)}`));
+		};
+		const serverCooldown = () => keepaliveSchedule.cooldownAt() > Date.now();
+		const retryHeaders = () => ({ 'retry-after': String(Math.max(1,
+			Math.ceil((Math.max(authenticationRetryAt, keepaliveSchedule.cooldownAt()) - Date.now()) / 1000))) });
+		const sendAuthenticationError = response => {
+			if (!reauthenticationBlocked) return sendError(response, 503, 'GENAI authentication is recovering; retry after the cooldown.', retryHeaders());
+			if (duoLoginFailed && authenticationRetryAt) return sendError(response, 503,
+				'Could not reach Duo MFA. GENAI Login is rechecking the saved session. Retry after the cooldown.', retryHeaders());
+			return sendLoginRequired(response);
+		};
+		const blockReauthentication = (retrySavedSession = false) => {
+			reauthenticationBlocked = true;
+			releaseGatewayWaiters(); // Wake pending requests to report the authentication decision.
+			authenticationRetryAt = 0;
+			if (retrySavedSession) {
+				keepaliveSchedule.failed(0, true);
+				authenticationRetryAt = keepaliveSchedule.snapshot().nextCheckAt;
+				trace('Duo navigation failed; checking the saved GENAI session without repeating MFA');
+			}
+			keepaliveInfo = { state: 'needs-login', ...(duoLoginFailed ? { reason: 'duo-unavailable' } : {}), lastCheckAt: Date.now(), nextCheckAt: null };
+			status('Authentication required; reconnect');
+		};
 		const loginTrace = message => {
 			trace(message);
 			if (!isCurrentConnection()) return;
@@ -649,37 +731,45 @@ function activate(context) {
 						if (!savedSession || !await session.valid(AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]))) {
 							throw Object.assign(new Error('Shared session needs explicit verification'), { code: 'SESSION_RESUME_REQUIRED', retryAuthentication: false });
 						}
-					} else retainedBrowser = await login(session, account, controller.signal, loginTrace, undefined, diagnostic, !diagnostic,
-						{ force: true });
+					} else {
+						const { browserLogin: login } = require('./browser-auth');
+						// Stage reauthentication so an in-flight request cannot overwrite a newly verified jar.
+						const loginSession = force ? new Session(requireFreshLogin ? undefined : session.jar.toJSON(), trace) : session;
+						retainedBrowser = await login(loginSession, account, controller.signal, loginTrace, undefined, diagnostic, !diagnostic,
+							{ force: true });
+						controller.signal.throwIfAborted();
+						if (!isCurrentConnection()) return;
+						session.jar = loginSession.jar;
+					}
 					controller.signal.throwIfAborted();
-					if (active !== controller) return;
+					if (!isCurrentConnection()) return;
 					automaticLoginBlocked = false;
 					sessionVersion++;
+					lastProbeAt = -Infinity;
 					authenticationRetryAt = 0;
-					authenticationFailures = 0;
-					healthFailures = 0;
-					void persist().then(async saved => {
-						if (!saved || !isCurrentConnection()) return;
-						const revision = intentRevision;
-						const next = await sharedControl.update('connected', revision);
-						if (next && isCurrentConnection() && intentRevision === revision) { controlState = next; intentRevision = next.revision; }
-					}).catch(error => trace(`Shared session readiness unavailable: code=${transportCode(error)}`));
+					recoveryLoginAllowed = false;
+					duoLoginFailed = false;
+					requireFreshLogin = false;
+					upstreamRecovery = false;
+					releaseGatewayWaiters();
+					publishSession();
 					if (!isCurrentConnection()) return;
 					keepaliveSchedule.checked();
 					keepaliveInfo = { state: 'healthy', lastCheckAt: Date.now() };
 					stats.connectedAt ??= Date.now(); trace('Authenticated; session persistence scheduled'); status(`Connected :${stats.port}`);
 				})().catch(error => {
+					if (isCurrentConnection()) keepaliveSchedule.defer(error.retryAfterMs || (error.status === 429 ? 30000 : 0));
 					if (force && isCurrentConnection()) {
-						if (temporaryAuthenticationFailure(error) && ++authenticationFailures <= 2) {
-							keepaliveSchedule.failed(error.retryAfterMs);
+						if (!requireFreshLogin && temporaryAuthenticationFailure(error)) {
+							if (!authenticationRetryAt) recoveryLoginAllowed = true;
+							keepaliveSchedule.failed(0, true);
 							authenticationRetryAt = keepaliveSchedule.snapshot().nextCheckAt;
-							keepaliveInfo = { state: 'retrying', lastCheckAt: Date.now() };
-							trace(`Authentication: temporary failure code=${transportCode(error)} status=${error.status || 'unknown'}; recovery retry ${authenticationFailures}/2 scheduled`);
+							keepaliveInfo = { state: 'retrying', reason: 'auth-retry-probe', lastCheckAt: Date.now() };
+							trace(`Authentication: temporary failure code=${transportCode(error)} status=${error.status || 'unknown'}; saved-session check scheduled`);
 							status('Connection interrupted; retrying');
 						} else {
-							reauthenticationBlocked = true;
-							keepaliveInfo = { state: 'needs-login', lastCheckAt: Date.now(), nextCheckAt: null };
-							status('Authentication required; reconnect');
+							duoLoginFailed = error.code === 'DUO_UNAVAILABLE';
+							blockReauthentication(duoLoginFailed && !requireFreshLogin);
 						}
 					}
 					throw error;
@@ -687,149 +777,247 @@ function activate(context) {
 			}
 			return authentication;
 		};
-		reconnectActive = async () => {
-			if (!isCurrentConnection() || authentication) return authentication;
-			trace('Manual recovery requested; preserving listener and active streams');
-			reauthenticationBlocked = false;
-			authenticationRetryAt = 0;
-			authenticationFailures = 0;
-			healthFailures = 0;
-			healthRecoveryAttempted = false;
-			try { await authenticate(true); } catch (error) { await reportError(error); }
-		};
 		const scheduleKeepalive = () => {
 			if (!isCurrentConnection()) return;
 			clearTimeout(keepaliveTimer);
 			keepaliveTimer = undefined;
-			if (authentication || reauthenticationBlocked) return;
+			if (keepaliveInFlight || authentication || reauthenticationBlocked && !authenticationRetryAt) return;
 			const plan = keepaliveSchedule.snapshot();
 			const milliseconds = Math.max(0, plan.nextCheckAt - Date.now());
 			keepaliveInfo = { ...keepaliveInfo, nextCheckAt: plan.nextCheckAt, expiresAt: plan.expiresAt, expiring: plan.expiring };
-			keepaliveTimer = setTimeout(runKeepalive, milliseconds);
+			// Long server deadlines can exceed the native timer range. The callback rechecks the deadline.
+			keepaliveTimer = setTimeout(runKeepalive, Math.min(milliseconds, 0x7fffffff));
 			keepaliveTimer.unref?.();
 		};
-		const runKeepalive = async () => {
-			if (!isCurrentConnection() || keepaliveInFlight) return;
-			if (authentication || reauthenticationBlocked) return;
-			const activityVersion = keepaliveSchedule.snapshot().activityVersion;
+		const runKeepalive = (explicit = false) => {
+			if (!isCurrentConnection() || authentication) return;
+			if (keepaliveInFlight) return keepaliveInFlight;
+			const duoProbe = reauthenticationBlocked && duoLoginFailed;
+			if (reauthenticationBlocked && (!duoProbe || !authenticationRetryAt && !explicit)) return;
+			if (serverCooldown()) { scheduleKeepalive(); return; }
+			clearTimeout(keepaliveTimer);
+			const activityVersion = keepaliveSchedule.activityVersion();
 			const checkedSessionVersion = sessionVersion;
-			keepaliveInFlight = true;
-			keepaliveInfo = { state: 'checking', lastCheckAt: Date.now() };
-			dashboard?.refresh();
-			try {
-				if (authenticationRetryAt) {
-					await authenticate(true);
-					return;
-				}
+			lastProbeAt = Date.now();
+			const stillCurrent = () => isCurrentConnection() && checkedSessionVersion === sessionVersion &&
+				!authentication && reauthenticationBlocked === duoProbe;
+			const recentSuccess = () => activityVersion !== keepaliveSchedule.activityVersion();
+			const recoveryProbe = duoProbe || Boolean(authenticationRetryAt);
+			// Keep the last health result visible while a probe is in progress.
+			const check = async () => {
 				let valid;
 				try {
-					valid = await session.valid(AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]));
+					const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+					valid = await session.valid(signal, (url, options) => {
+						const { fetch, dispatcher } = getUpstream();
+						return fetch(url, { ...options, dispatcher });
+					});
 				} catch (error) {
-					if (!isCurrentConnection()) return;
-					if (checkedSessionVersion !== sessionVersion) return;
-					if (activityVersion !== keepaliveSchedule.snapshot().activityVersion) throw error;
-					healthFailures++;
-					if (healthFailures < 3 || healthRecoveryAttempted || !(temporaryAuthenticationFailure(error) || error.name === 'TimeoutError') ||
-						error.status === 429 || error.retryAfterMs > 0) throw error;
-					if (authenticationRetryAt > Date.now()) throw error;
-					healthRecoveryAttempted = true;
-					trace('Keepalive: repeated session checks unavailable; attempting one browser recovery');
-					await authenticate(true);
+					if (!stillCurrent()) return;
+					const retryAfterMs = error.retryAfterMs || (error.status === 429 ? 30000 : 0);
+					if (recentSuccess() && upstreamRecovery) { keepaliveSchedule.defer(retryAfterMs); return; }
+					const live = recentSuccess();
+					const fastProbe = (upstreamRecovery || recoveryProbe) &&
+						(gatewayUnavailable(error.status) || transientUpstreamFailure(transportCode(error)));
+					const probeUnavailable = upstreamRecovery && fastProbe && !live;
+					// One failed check can race a quick recovery. Keep the first short model retry eligible.
+					if (probeUnavailable && previousProbeUnavailable) gatewayOutage ??= new AbortController();
+					previousProbeUnavailable = probeUnavailable;
+					if (live && !retryAfterMs && !serverCooldown()) keepaliveSchedule.checked();
+					else keepaliveSchedule.failed(retryAfterMs, fastProbe);
+					if (recoveryProbe) {
+						authenticationRetryAt = keepaliveSchedule.snapshot().nextCheckAt;
+						keepaliveInfo = duoProbe ? { ...keepaliveInfo, state: 'needs-login' } :
+							{ state: 'retrying', reason: 'auth-retry-probe', lastCheckAt: lastProbeAt };
+					} else {
+						keepaliveInfo = { state: live ? 'healthy' : 'error', lastCheckAt: lastProbeAt,
+							...(upstreamRecovery ? { reason: 'upstream-unavailable' } : {}) };
+					}
+					trace(`Keepalive: temporary failure code=${transportCode(error)} status=${Number.isInteger(error.status) ? error.status : 'unknown'} recentSuccess=${live}; no reauthentication`);
 					return;
 				}
-				if (!isCurrentConnection()) return;
-				if (checkedSessionVersion !== sessionVersion || activityVersion !== keepaliveSchedule.snapshot().activityVersion) {
-					keepaliveSchedule.checked();
-					keepaliveInfo = { state: 'healthy', lastCheckAt: Date.now() };
-					trace('Keepalive: stale check ignored after newer authentication or successful upstream activity');
+				if (!stillCurrent() || (recentSuccess() && upstreamRecovery)) return;
+				if (serverCooldown()) {
+					keepaliveInfo = { ...keepaliveInfo, state: duoProbe ? 'needs-login' : recoveryProbe || upstreamRecovery ? 'retrying' : 'healthy' };
 					return;
 				}
-				if (valid) {
-					healthFailures = 0;
-					healthRecoveryAttempted = false;
-					authenticationRetryAt = 0;
-					authenticationFailures = 0;
-					void persist();
-					keepaliveSchedule.checked();
-					keepaliveInfo = { state: 'healthy', lastCheckAt: Date.now() };
+				if (valid || recentSuccess()) {
+					stats.connectedAt ??= Date.now();
+					if (recoveryProbe) {
+						reauthenticationBlocked = false;
+						authenticationRetryAt = 0;
+						recoveryLoginAllowed = false;
+						sessionVersion++;
+						publishSession();
+					} else void persist();
+					keepaliveSchedule.checked(valid);
+					releaseGatewayWaiters();
+					// A valid session does not prove the generation endpoint has recovered.
+					keepaliveInfo = upstreamRecovery ? { state: 'error', reason: 'upstream-session-valid', lastCheckAt: lastProbeAt } :
+						{ state: 'healthy', lastCheckAt: lastProbeAt };
 					status(`Connected :${stats.port}`);
-					trace('Keepalive: session valid');
-				} else {
-					keepaliveInfo = { state: 'reauthenticating', lastCheckAt: Date.now() };
-					dashboard?.refresh();
-					trace('Keepalive: authentication endpoint rejected the session; reauthenticating');
+					trace(valid ? 'Keepalive: session valid' : 'Keepalive: stale check ignored after newer successful upstream activity');
+					return;
+				}
+				if (!explicit && (duoLoginFailed || recoveryProbe && !recoveryLoginAllowed)) {
+					blockReauthentication();
+					trace('Keepalive: saved session still rejected after login failed; waiting for explicit reconnect');
+					return;
+				}
+				trace('Keepalive: authentication endpoint rejected the session; reauthenticating');
+				if (duoProbe) {
+					reauthenticationBlocked = false;
+					duoLoginFailed = false;
+				}
+				recoveryLoginAllowed = false;
+				try {
 					await authenticate(true);
-					if (!isCurrentConnection()) return;
-					void persist();
-					keepaliveSchedule.checked();
-					keepaliveInfo = { state: 'healthy', lastCheckAt: Date.now() };
-					trace('Keepalive: reauthenticated');
+					if (isCurrentConnection()) trace('Keepalive: reauthenticated');
+				} catch (error) {
+					if (isCurrentConnection() && reauthenticationBlocked) void reportError(error);
 				}
-			} catch (error) {
-				if (isCurrentConnection()) {
-					if (reauthenticationBlocked) {
-						trace(`Keepalive: reauthentication failed code=${transportCode(error)}; manual reconnect required, active streams preserved`);
-						void reportError(error);
-						return;
-					}
-					if (authenticationRetryAt > Date.now()) {
-						trace('Keepalive: temporary reauthentication failure; waiting for recovery cooldown');
-						return;
-					}
-					const recentSuccess = activityVersion !== keepaliveSchedule.snapshot().activityVersion;
-					if (recentSuccess && !error.retryAfterMs) keepaliveSchedule.checked(); else keepaliveSchedule.failed(error.retryAfterMs);
-					keepaliveInfo = { state: recentSuccess ? 'healthy' : 'error', lastCheckAt: Date.now() };
-					trace(`Keepalive: temporary failure code=${transportCode(error)} status=${Number.isInteger(error.status) ? error.status : 'unknown'} recentSuccess=${recentSuccess}; no reauthentication`);
-				}
-			}
-			finally {
-				keepaliveInFlight = false;
+			};
+			keepaliveInFlight = check().finally(() => {
+				keepaliveInFlight = undefined;
 				if (isCurrentConnection()) { scheduleKeepalive(); dashboard?.refresh(); }
-			}
+			});
+			return keepaliveInFlight;
 		};
-		const startKeepalive = () => { clearTimeout(keepaliveTimer); scheduleKeepalive(); };
-		const noteActivity = (authenticated = true) => {
+		reconnectActive = async () => {
+			if (!isCurrentConnection() || authentication) return authentication;
+			if (serverCooldown()) return;
+			// A terminal MFA rejection still needs an explicit login. Other clicks share the probe or its result.
+			if (!reauthenticationBlocked || authenticationRetryAt) {
+				if (keepaliveInFlight) return keepaliveInFlight;
+				const retryAt = keepaliveSchedule.retryAt();
+				if (upstreamRecovery && retryAt === undefined) return; // The session already passed its recovery check.
+				if (Date.now() < Math.max(lastProbeAt + recoveryProbeSpacingMs, retryAt ?? 0)) return;
+			}
+			trace('Manual recovery requested; preserving listener and active streams');
+			if (duoLoginFailed && !requireFreshLogin) {
+				if (reauthenticationBlocked && keepaliveInFlight) {
+					await keepaliveInFlight;
+					if (!reauthenticationBlocked) return authentication;
+				}
+				return runKeepalive(true);
+			}
+			if (!reauthenticationBlocked) return runKeepalive(true);
+			reauthenticationBlocked = false;
+			authenticationRetryAt = 0;
+			recoveryLoginAllowed = false;
+			try { await authenticate(true); } catch (error) { await reportError(error); }
+		};
+		const recoverUpstream = (reason, retryAfterMs = 0) => {
 			if (!isCurrentConnection()) return;
-			keepaliveSchedule.activity(authenticated);
-			if (authenticated) { healthFailures = 0; healthRecoveryAttempted = false; authenticationRetryAt = 0; authenticationFailures = 0; }
-			if (!keepaliveInFlight && !reauthenticationBlocked && !authenticationRetryAt) keepaliveInfo = { state: 'healthy', lastCheckAt: keepaliveInfo.lastCheckAt };
+			keepaliveSchedule.defer(retryAfterMs);
+			if (authentication || reauthenticationBlocked) return;
+			if (!upstreamRecovery && !authenticationRetryAt) {
+				upstreamRecovery = true;
+				if (keepaliveSchedule.expedite(lastProbeAt + recoveryProbeSpacingMs)) {
+					keepaliveInfo = { ...keepaliveInfo, state: 'retrying', reason: 'upstream-unavailable' };
+					trace(`Upstream recovery: checking the existing session after ${reason}`);
+				} else {
+					keepaliveInfo = { ...keepaliveInfo, state: 'error', reason: 'upstream-session-valid' };
+				}
+			} else if (!retryAfterMs) return;
 			scheduleKeepalive();
+			dashboard?.refresh();
+		};
+		const noteActivity = (authenticated = true, generation = false) => {
+			if (!isCurrentConnection()) return;
+			if (authenticationRetryAt || reauthenticationBlocked) authenticated = false;
+			keepaliveSchedule.activity(authenticated);
+			if (authenticated) {
+				releaseGatewayWaiters();
+				upstreamRecovery = false;
+				authenticationRetryAt = 0;
+				recoveryLoginAllowed = false;
+				if (generation) duoLoginFailed = false;
+			}
+			if (!keepaliveInFlight && !reauthenticationBlocked && !authenticationRetryAt && !upstreamRecovery) {
+				keepaliveInfo = { state: 'healthy', lastCheckAt: keepaliveInfo.lastCheckAt };
+			}
+			scheduleKeepalive();
+		};
+		// Only the unsent owner of a model retry waits here. Other callers have a short join budget.
+		const waitForGenerationWindow = async (entry, lifetime) => {
+			const started = Date.now();
+			const modelDeadline = started + maxModelWaitMs;
+			const gatewayDeadline = started + maxGatewayWaitMs;
+			let recoverySignal;
+			for (;;) {
+				lifetime.signal.throwIfAborted();
+				const now = Date.now();
+				const remaining = entry.retryAt - now;
+				if (remaining > 0) {
+					if (entry.retryAt > modelDeadline) return false;
+					lifetime.setIdleTimeout(0);
+					if (remaining > 3000) trace(`Generation recovery: waiting ${remaining}ms before forwarding an unsent request`);
+					await require('node:timers/promises').setTimeout(remaining, undefined, { signal: lifetime.signal, ref: false });
+					continue; // A concurrent upstream response can extend the provider deadline.
+				}
+				const outage = entry.cause !== 'HTTP 429' && gatewayOutage;
+				const login = authentication;
+				if (reauthenticationBlocked || (!outage && !login)) return true;
+				// Session health is a hint. After a bounded wait let one eligible request try its own model.
+				if (now >= gatewayDeadline || recoverySignal?.aborted) return true;
+				lifetime.setIdleTimeout(0);
+				if (!recoverySignal) {
+					trace('Generation recovery: waiting for the existing session check before forwarding');
+					recoverySignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(gatewayDeadline - now)]);
+				}
+				try {
+					if (login) await require('./bridge-stream').waitForSignal(login, recoverySignal);
+					else await require('node:events').once(outage.signal, 'abort', { signal: recoverySignal });
+				} catch {
+					lifetime.signal.throwIfAborted();
+					// The caller rechecks authentication; an expired wait must still respect the model deadline.
+					return entry.retryAt <= Date.now();
+				}
+			}
 		};
 		const downloadPlatformImage = async (url, lifetime, limit) => {
 			const target = new URL(url, ORIGIN);
 			if (target.origin !== ORIGIN || target.username || target.password || !/^\/api\/v1\/files\/[^/]+\/content$/.test(target.pathname)) throw new Error('Untrusted image file reference');
-			const image = await session.request(target.href, { signal: lifetime.signal, fetch: upstreamFetch, dispatcher, checkSession: true });
+			const image = await session.request(target.href, { signal: lifetime.signal, ...getUpstream(), checkSession: true });
 			lifetime.touch();
 			if (!image.ok || !image.body) { await image.body?.cancel(); throw new Error(`Image file download failed with HTTP ${image.status}`); }
 			return readImageResponseBody(image, lifetime, limit);
 		};
 		const settleRequest = requestStats => {
+			if (!requestStats) return;
 			getHistory().finish(requestStats);
 			if (active !== controller || controller.signal.aborted) return;
-			if (commitRequest(stats, requestStats)) dashboard?.refresh();
+			if (require('./stats').commitRequest(stats, requestStats)) dashboard?.refresh();
 		};
 		const handle = async (request, response, permit) => {
 			const route = request.method === 'POST' && request.url === '/v1/chat/completions' ? '/api/v1/chat/completions'
 				: request.method === 'POST' && request.url === '/v1/images/generations' ? '/api/v1/images/generations'
 					: request.method === 'GET' && request.url === '/v1/models' ? '/api/v1/models' : null;
 			if (!route) return sendError(response, 404, 'Not found');
+			const { createRequestLifetime, waitForSignal, forwardBody, proxyResponseHeaders } = require('./bridge-stream');
+			const { MAX_JSON_REQUEST_BODY, parseRequestBody, recordRequest, createUsageParser } = require('./stats');
 			const lifetime = createRequestLifetime(response, controller.signal);
 			const cancelRequest = () => request.destroy();
 			lifetime.signal.addEventListener('abort', cancelRequest, { once: true });
 			const startedAt = Date.now();
 			const bodyBudget = permit ? permit.bytes / 2 : MAX_JSON_REQUEST_BODY;
 			let bytes = 0;
-			let requestStats, usageParser;
+			let requestStats, usageParser, upstreamSessionVersion, upstreamStatus, modelRetryAfter;
 			try {
+			if (authenticationRetryAt && authenticationRetryAt <= Date.now()) {
+				await waitForSignal(runKeepalive(), lifetime.signal);
+			}
 			if (reauthenticationBlocked) return sendAuthenticationError(response);
-			if (authentication) {
-				try { await waitForSignal(authentication, lifetime.signal); } catch (error) {
+			const pendingLogin = authentication;
+			if (pendingLogin) {
+				try { await waitForSignal(pendingLogin, lifetime.signal); } catch (error) {
 					if (lifetime.signal.aborted) throw error;
 					return sendAuthenticationError(response);
 				}
 			}
 			lifetime.signal.throwIfAborted();
-			if (authenticationRetryAt > Date.now()) return sendError(response, 503, 'GENAI authentication is recovering; retry after the cooldown.', retryHeaders());
+			if (reauthenticationBlocked || authenticationRetryAt) return sendAuthenticationError(response);
 			const chunks = []; let size = 0;
 			for await (const chunk of request) {
 				lifetime.signal.throwIfAborted(); size += chunk.length;
@@ -840,23 +1028,131 @@ function activate(context) {
 			const idleSeconds = vscode.workspace.getConfiguration('genai-login').get('idleTimeoutSeconds', 0);
 			const idleMs = Number.isInteger(idleSeconds) && idleSeconds >= 0 && idleSeconds <= 86400 ? idleSeconds * 1000 : 0;
 			lifetime.setIdleTimeout(idleMs);
-			const options = { method: request.method, body: request.method === 'POST' ? chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size) : undefined, headers: { 'content-type': 'application/json', Accept: 'application/json' }, signal: lifetime.signal, fetch: upstreamFetch, dispatcher };
+			const options = { method: request.method, body: request.method === 'POST' ? chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, size) : undefined, headers: { 'content-type': 'application/json', Accept: 'application/json' }, signal: lifetime.signal };
 			chunks.length = 0;
 			permit?.shrink(options.body?.length || 0);
 			let requestPayload = request.method === 'POST' ? parseRequestBody(options.body) : undefined;
 			if (request.method === 'POST') {
-				requestStats = recordRequest(stats, options.body, startedAt, requestPayload);
+				requestStats = recordRequest(getStats(), options.body, startedAt, requestPayload);
 				getHistory().start();
 				dashboard?.refresh();
 			}
+			const model = requestPayload?.model;
+			const modelKey = typeof model === 'string' && model.length <= 256 ? model.trim() : '';
+			const headersFor = (result, type) => {
+				const headers = proxyResponseHeaders(result.headers, type);
+				if (modelRetryAfter) headers['retry-after'] = modelRetryAfter;
+				return headers;
+			};
+			const remainingSeconds = entry => String(Math.max(1, Math.ceil((entry.retryAt - Date.now()) / 1000)));
+			const sendCooldown = entry => {
+				const limited = entry.cause === 'HTTP 429';
+				const seconds = remainingSeconds(entry);
+				const problem = limited ? 'provider rate limit' : 'temporary gateway failure';
+				return sendError(response, limited ? 429 : 502,
+					`GENAI ${problem} (${entry.cause}). Retry this model in ${seconds}s.`, { 'retry-after': seconds });
+			};
 			const forwardUpstream = async (routePath, requestOptions) => {
-				const version = sessionVersion;
-				let result = await session.request(ORIGIN + routePath, requestOptions);
-				if (result.status !== 401) return result;
+				const key = requestOptions.method === 'POST' ? `${routePath}:${modelKey}` : undefined;
+				const deferGeneration = (previous, retryAfter, cause) => {
+					if (!key) return;
+					const current = generationBackoff.get(key);
+					if (current && current !== previous) {
+						if (retryAfter) extendGenerationDeadline(current, Date.now() + retryAfter, cause);
+						return current;
+					}
+					const failures = Math.min((previous?.failures || 0) + 1, 5);
+					const delay = retryAfter || Math.min(2000 * 2 ** (failures - 1), maxModelWaitMs);
+					if (!current && generationBackoff.size >= 64) {
+						for (const [oldKey, entry] of generationBackoff) {
+							if (!entry.attempt) generationBackoff.delete(oldKey);
+							if (generationBackoff.size < 64) break;
+						}
+					}
+					const now = Date.now();
+					// An earlier in-flight call may have advertised a longer limit after this attempt was sent.
+					const entry = { failures, cause, retryAt: now + delay };
+					if (current) extendGenerationDeadline(entry, current.retryAt, current.cause);
+					generationBackoff.set(key, entry);
+					const reason = cause.startsWith('HTTP ') ? `status=${cause.slice(5)}` : `code=${cause}`;
+					trace(`Generation cooldown: ${reason} retryInMs=${entry.retryAt - now}`);
+					return entry;
+				};
+				const requestUpstream = async () => {
+					let backoff = key && generationBackoff.get(key);
+					const waitSignal = backoff?.attempt && AbortSignal.any([lifetime.signal, AbortSignal.timeout(3000)]);
+					while (backoff?.attempt) {
+						const waitingFor = backoff;
+						let handedOff;
+						lifetime.setIdleTimeout(0);
+						try {
+							handedOff = await waitForSignal(backoff.attempt, waitSignal);
+						} catch {
+							lifetime.signal.throwIfAborted();
+							return sendCooldown(generationBackoff.get(key) || backoff);
+						}
+						backoff = generationBackoff.get(key);
+						if (backoff && (!handedOff || backoff !== waitingFor)) return sendCooldown(backoff);
+					}
+					const attempt = backoff ? Promise.withResolvers() : undefined;
+					if (attempt) backoff.attempt = attempt.promise;
+					let sent = false;
+					try {
+						if (backoff) {
+							const ready = await waitForGenerationWindow(backoff, lifetime);
+							lifetime.signal.throwIfAborted();
+							if (!ready || backoff.retryAt > Date.now()) return sendCooldown(backoff);
+						}
+						if (authentication || reauthenticationBlocked || authenticationRetryAt) return sendAuthenticationError(response);
+						lifetime.setIdleTimeout(idleMs);
+						upstreamSessionVersion = sessionVersion;
+						let result;
+						try {
+							const transport = getUpstream();
+							sent = true;
+							result = await session.request(ORIGIN + routePath, { ...requestOptions, ...transport });
+						}
+						catch (error) {
+							const idleTimeout = lifetime.signal.reason?.name === 'TimeoutError';
+							const code = transportCode(idleTimeout ? lifetime.signal.reason : error);
+							if (upstreamSessionVersion === sessionVersion && (!lifetime.signal.aborted || idleTimeout) && transientUpstreamFailure(code)) {
+								const entry = deferGeneration(backoff, 0, code);
+								if (entry) modelRetryAfter = remainingSeconds(entry);
+							}
+							throw error;
+						}
+						if (upstreamSessionVersion !== sessionVersion) return result;
+						if (gatewayUnavailable(result.status) || result.status === 429) {
+							const retryAfter = retryAfterMilliseconds(result.headers, Date.now()) || (result.status === 429 ? 30000 : 0);
+							if (gatewayUnavailable(result.status)) recoverUpstream(`HTTP ${result.status}`, retryAfter);
+							else { keepaliveSchedule.defer(retryAfter); scheduleKeepalive(); }
+							const entry = deferGeneration(backoff, retryAfter, `HTTP ${result.status}`);
+							if (entry) modelRetryAfter = remainingSeconds(entry);
+						} else if (result.ok && backoff && backoff === generationBackoff.get(key) && backoff.retryAt <= Date.now()) {
+							generationBackoff.delete(key);
+						}
+						return result;
+					} finally {
+						if (attempt) {
+							backoff.attempt = undefined;
+							attempt.resolve(!sent && lifetime.signal.aborted);
+						}
+					}
+				};
+				const result = await requestUpstream();
+				if (result?.status !== 401) return result;
+				const version = upstreamSessionVersion;
 				await result.body?.cancel();
 				if (reauthenticationBlocked) { sendAuthenticationError(response); return undefined; }
-				if (authenticationRetryAt > Date.now()) {
-					sendError(response, 503, 'GENAI authentication is recovering; retry after the cooldown.', retryHeaders());
+				if (!authentication && version === sessionVersion && (authenticationRetryAt || serverCooldown())) {
+					sendAuthenticationError(response);
+					return undefined;
+				}
+				if (!authentication && version === sessionVersion && duoLoginFailed) {
+					requireFreshLogin = true;
+					blockReauthentication();
+					scheduleKeepalive();
+					sendAuthenticationError(response);
 					return undefined;
 				}
 				trace(version === sessionVersion ? 'Proxy: authentication rejected with HTTP 401; attempting one login before forwarding' : 'Proxy: stale HTTP 401 from previous session; retrying with the refreshed session');
@@ -868,7 +1164,16 @@ function activate(context) {
 				}
 				lifetime.signal.throwIfAborted();
 				lifetime.setIdleTimeout(idleMs);
-				return session.request(ORIGIN + routePath, requestOptions);
+				const retried = await requestUpstream();
+				if (retried?.status !== 401) return retried;
+				await retried.body?.cancel();
+				if (upstreamSessionVersion === sessionVersion && !authentication) {
+					requireFreshLogin = true;
+					blockReauthentication();
+					scheduleKeepalive();
+				}
+				sendAuthenticationError(response);
+				return undefined;
 			};
 			if (route === '/api/v1/chat/completions') {
 				if (requestPayload && isImageChatModel(requestPayload.model)) {
@@ -876,24 +1181,26 @@ function activate(context) {
 					if (!prompt) return sendError(response, 400, 'The image model requires a text prompt in the last user message');
 					const imagePayload = { prompt, n: Number.isInteger(requestPayload.n) && requestPayload.n >= 1 && requestPayload.n <= 6 ? requestPayload.n : 1 };
 					if (typeof requestPayload.size === 'string' && /^\d{1,5}x\d{1,5}$/.test(requestPayload.size)) imagePayload.size = requestPayload.size;
-					const imageResult = await forwardUpstream('/api/v1/images/generations', { method: 'POST', body: Buffer.from(JSON.stringify(imagePayload)), headers: { 'content-type': 'application/json', Accept: 'application/json' }, signal: lifetime.signal, fetch: upstreamFetch, dispatcher });
+					const imageResult = await forwardUpstream('/api/v1/images/generations', { method: 'POST', body: Buffer.from(JSON.stringify(imagePayload)), headers: { 'content-type': 'application/json', Accept: 'application/json' }, signal: lifetime.signal });
 					if (!imageResult) return;
 					lifetime.touch();
 					void persist();
 					if (!imageResult.ok) {
-						response.writeHead(imageResult.status, proxyResponseHeaders(imageResult.headers));
-						if (!imageResult.body) return response.end();
-						await forwardBody(imageResult.body, response, lifetime, chunk => { bytes += chunk.length; });
+						response.writeHead(imageResult.status, headersFor(imageResult));
+						const body = imageResult.readable ?? imageResult.body;
+						if (!body) return response.end();
+						await forwardBody(body, response, lifetime, chunk => { bytes += chunk.length; });
 						trace(`Proxy completed: status=${imageResult.status} elapsedMs=${Date.now() - startedAt} bytes=${bytes} image=chat`);
 						return;
 					}
-					noteActivity();
+					if (upstreamSessionVersion === sessionVersion && !authentication) noteActivity(true, true);
 					let platformPayload;
 					const platformBody = await readImageResponseBody(imageResult, lifetime, 1024 * 1024);
 					try { platformPayload = JSON.parse(platformBody.toString('utf8')); } catch { platformPayload = undefined; }
-					const generated = await convertImageResponse(platformPayload, (url, limit) => downloadPlatformImage(url, lifetime, limit));
+					const generated = await convertImageResponse(platformPayload, (url, limit) => downloadPlatformImage(url, lifetime, limit),
+						(bytes, mime) => `![Qwen-Image](data:${mime};base64,${bytes.toString('base64')})`);
 					if (!generated.length) return sendError(response, 502, 'Image generation did not return a downloadable image');
-					const content = generated.map(image => `![Qwen-Image](data:${detectImageMimeType(Buffer.from(image.b64_json, 'base64'))};base64,${image.b64_json})`).join('\n\n');
+					const content = generated.join('\n\n');
 					const created = Math.floor(Date.now() / 1000);
 					const id = `chatcmpl-image-${created}`;
 					const usage = null;
@@ -921,12 +1228,15 @@ function activate(context) {
 			requestPayload = undefined;
 			const result = await forwardUpstream(route, options);
 			if (!result) return;
+			upstreamStatus = result.status;
 			lifetime.touch();
 			void persist();
 			const contentType = result.headers.get('content-type') || 'application/json';
 			const sessionAccepted = result.ok && /application\/json|text\/event-stream/i.test(contentType);
-			if (sessionAccepted) noteActivity();
-			if (isCurrentConnection() && !authentication && !reauthenticationBlocked && !authenticationRetryAt) status(`Connected :${stats.port}`);
+			if (sessionAccepted && upstreamSessionVersion === sessionVersion && !authentication) {
+				noteActivity(true, request.method === 'POST');
+				if (isCurrentConnection() && !reauthenticationBlocked && !authenticationRetryAt) status(`Connected :${stats.port}`);
+			}
 			if (route === '/api/v1/images/generations' && result.ok) {
 				let payload;
 				const platformBody = await readImageResponseBody(result, lifetime, 1024 * 1024);
@@ -938,20 +1248,31 @@ function activate(context) {
 				trace(`Proxy completed: status=200 elapsedMs=${Date.now() - startedAt} bytes=${body.length} images=${data.length}`);
 				return response.end(body);
 			}
-			response.writeHead(result.status, proxyResponseHeaders(result.headers, contentType));
-			if (!result.body) { settleRequest(requestStats); return response.end(); }
-			usageParser = createUsageParser(contentType, requestStats);
+			const writeHead = () => response.writeHead(result.status, headersFor(result, contentType));
 			const normalizeStream = result.status === 200 && contentType.toLowerCase().includes('text/event-stream');
-			await forwardBody(result.body, response, lifetime, chunk => {
+			const body = result.readable ?? result.body;
+			if (!normalizeStream || !body) writeHead();
+			if (!body) return response.end(); // The finally block settles every request.
+			usageParser = createUsageParser(contentType, requestStats);
+			await forwardBody(body, response, lifetime, chunk => {
 				bytes += chunk.length;
 				if (!normalizeStream) usageParser.consume(chunk);
 				if (sessionAccepted && Date.now() - keepaliveSchedule.lastActivityAt() >= 15000) noteActivity(false);
-			}, normalizeStream, usageParser.consumeEvent);
+			}, normalizeStream, usageParser.consumeEvent, normalizeStream ? { writeHead, heartbeatMs: 15000 } : undefined);
 			if (sessionAccepted) noteActivity(false);
 			trace(`Proxy completed: status=${result.status} elapsedMs=${Date.now() - startedAt} bytes=${bytes}`);
 			} catch (error) {
-				const reason = lifetime.signal.reason?.name === 'TimeoutError' ? lifetime.signal.reason : error;
-				trace(`Proxy failed: code=${transportCode(reason)} elapsedMs=${Date.now() - startedAt} bytes=${bytes} cancelled=${lifetime.signal.aborted}`);
+				const idleTimeout = lifetime.signal.reason?.name === 'TimeoutError';
+				const code = transportCode(idleTimeout ? lifetime.signal.reason : error);
+				trace(`Proxy failed: code=${code} elapsedMs=${Date.now() - startedAt} bytes=${bytes} cancelled=${lifetime.signal.aborted} upstreamStatus=${upstreamStatus ?? 'unknown'} headersSent=${response.headersSent}`);
+				const transient = (!lifetime.signal.aborted || idleTimeout) && transientUpstreamFailure(code);
+				if (upstreamSessionVersion === sessionVersion && transient) recoverUpstream(code);
+				if (transient && !response.destroyed && !response.headersSent) {
+					return sendError(response, code === 'TimeoutError' ? 504 : 502,
+						upstreamStatus === 200 ? 'GENAI response was interrupted before it could be delivered. Retry once the service is available.' :
+							'Upstream request failed. Retry when network is available.',
+						modelRetryAfter ? { 'retry-after': modelRetryAfter } : {});
+				}
 				throw error;
 			} finally {
 				lifetime.signal.removeEventListener('abort', cancelRequest);
@@ -961,17 +1282,31 @@ function activate(context) {
 				settleRequest(requestStats);
 			}
 		};
-			await authenticate();
+			try { await authenticate(); }
+			catch (error) {
+				if (error.code !== 'DUO_UNAVAILABLE' || !savedSession || !isCurrentConnection()) throw error;
+				duoLoginFailed = true;
+				keepaliveSchedule.defer(error.retryAfterMs);
+				blockReauthentication(true);
+			}
 			if (!isCurrentConnection()) return;
 			automaticRetryAt = 0; automaticFailures = 0;
 			requestHandler = handle;
-			startKeepalive();
+			scheduleKeepalive();
+			if (context.globalStorageUri && history?.state() !== 'ready') {
+				const refreshHistory = () => { if (!syncDisposed) dashboard?.refresh(); };
+				void getHistory().reload(refreshHistory).then(refreshHistory);
+			}
 		} catch (error) {
 			if (controller.signal.aborted) return;
 			trace(`Connection failed: code=${transportCode(error)}; inspect preceding stage (no credentials logged)`); output.show(true);
 			if (active === controller) stop(false);
 			if (resuming && temporaryAuthenticationFailure(error)) resumeSavedSession = true;
-			if (automatic && (error.retryAuthentication === false ||
+			if (error.code === 'DUO_UNAVAILABLE') {
+				automaticLoginBlocked = true;
+				keepaliveInfo = { state: 'needs-login', reason: 'duo-unavailable', lastCheckAt: Date.now() };
+				status('Authentication required; reconnect');
+			} else if (automatic && (error.retryAuthentication === false ||
 				error.name === 'TimeoutError' && error.retryAuthentication !== true || error.code === 'CREDENTIALS_REJECTED')) {
 				automaticLoginBlocked = true;
 				keepaliveInfo = { state: 'needs-login', lastCheckAt: Date.now() };
@@ -981,8 +1316,9 @@ function activate(context) {
 				status('Session check timed out; retry available');
 				trace('Initial session check timed out; automatic connection remains available for the next request');
 			}
-			if (automatic && !automaticLoginBlocked && temporaryAuthenticationFailure(error)) {
-				const milliseconds = Math.max(Math.min(30000 * 2 ** Math.min(automaticFailures++, 4), 300000), error.retryAfterMs || 0);
+			if (!automaticLoginBlocked && (automatic && temporaryAuthenticationFailure(error) || sessionCooldown.until > Date.now())) {
+				const localDelay = automatic ? Math.min(30000 * 2 ** Math.min(automaticFailures++, 4), 300000) : 0;
+				const milliseconds = Math.max(localDelay, sessionCooldown.until - Date.now());
 				automaticRetryAt = Date.now() + milliseconds;
 				keepaliveInfo = { state: 'error', reason: error.code === 'SESSION_CHECK_TIMEOUT' ? 'session-check-timeout' : 'connection-unavailable',
 					lastCheckAt: Date.now(), nextCheckAt: automaticRetryAt };
@@ -1000,8 +1336,10 @@ function activate(context) {
 			await syncSharedState();
 			if (sharedState) { await controlSharedConnection('connect'); return; }
 		}
+		if (!active && sessionCooldown.until > Date.now()) return;
 		if (!automatic) resumeSavedSession = false;
-		if (active) return !automatic && !diagnostic && ['error', 'retrying', 'needs-login'].includes(keepaliveInfo.state) ? reconnectActive?.() : undefined;
+		if (active) return !automatic && !diagnostic && (['error', 'retrying', 'needs-login'].includes(keepaliveInfo.state) ||
+			keepaliveInfo.reason === 'duo-unavailable') ? reconnectActive?.() : undefined;
 		if (automatic && ['credentials', 'clear', 'diagnose'].some(name => pendingActions.has(name))) throw new Error('GENAI configuration is changing; retry after it completes.');
 		const pending = automatic ? {} : undefined;
 		if (pending) { pendingActions.set('connect', pending); dashboard?.refresh(); }
@@ -1018,13 +1356,6 @@ function activate(context) {
 		configuringModels = true;
 		try { await require('./copilot-config').configureModels(stats.port); }
 		finally { configuringModels = false; }
-	};
-	const mcp = async () => {
-		try {
-			if (!mcpChanges) throw new Error('当前 VS Code 不支持 MCP provider，请更新桌面版 VS Code。');
-			if (!imageMcpEnabled()) await vscode.workspace.getConfiguration('genai-login').update('imageMcp.enabled', true, vscode.ConfigurationTarget.Global);
-			void vscode.window.showInformationMessage('已启用 GENAI / Qwen Image 2.1 绘画 MCP。可在 Copilot Agent 中使用 generate_image；首次启动仍需按 VS Code 提示信任服务器。');
-		} catch (error) { await vscode.window.showErrorMessage(`GENAI 绘画 MCP 配置失败：${error.message}`); }
 	};
 	const port = async () => {
 		try {
@@ -1051,6 +1382,7 @@ function activate(context) {
 			return;
 		}
 		output.show(true);
+		if (sessionCooldown.until > Date.now()) { trace('GENAI requested a cooldown; diagnostic login deferred'); return; }
 		if (active && diagnosticActive) return;
 		if (active) returnToStandby();
 		await connect(true);
@@ -1123,7 +1455,7 @@ function activate(context) {
 		sharedState = undefined;
 		await startListener();
 	};
-	const actions = { connect, diagnose, credentials, models, mcp, port, disconnect, clear: async () => {
+	const actions = { connect, diagnose, credentials, models, port, disconnect, clear: async () => {
 		const target = await configurationTarget();
 		const version = connectionVersion;
 		const answer = await vscode.window.showWarningMessage('清除保存的账号和 Cookie？', { modal: true, detail: '当前连接将断开，账号和 Cookie 将删除。历史用量保留；此操作不会撤销服务器端会话。' }, '清除凭据');
@@ -1140,9 +1472,10 @@ function activate(context) {
 				'GENAI 登录后的会话验证网络超时。为避免重复 MFA，请稍后重新连接；无需清除账号。' :
 				'GENAI 会话检查网络超时，自动连接未禁用。请稍后重试请求或重新连接；无需清除账号。') :
 			error?.code === 'SESSION_UNAVAILABLE' ? 'GENAI 暂时不可用或请求受限。现有凭据未清除，请稍后重试。' :
+			error?.code === 'DUO_UNAVAILABLE' ? '无法连接 Duo。请在网络恢复后重新连接，等待 Duo 验证并返回 GENAI。' :
 			/msedge|executable.*exist|browser.*not found/i.test(error?.message || '') ? '无法启动 Microsoft Edge。请确认 Edge 已安装，再重试连接。' :
 			error?.code === 'CREDENTIALS_REJECTED' ? 'UMPASS 未接受登录。请检查账号和密码，再重试。' :
-			error?.name === 'TimeoutError' ? '登录等待超时。请确认手机上的 MFA 已完成，或使用可见诊断查看阻塞页面。' :
+			error?.name === 'TimeoutError' ? '登录等待超时。请检查 Duo 是否可访问，或使用可见诊断查看验证停在哪一步。' :
 			/ERR_|UND_ERR|ECONN|ENOTFOUND|BROWSER_SESSION_TRANSPORT/.test(transportCode(error)) ? '登录网络连接失败。请检查网络后重试，保存的凭据未清除。' :
 			'GENAI 登录未完成。请查看日志中的失败阶段，或使用可见诊断。';
 		const choice = await vscode.window.showErrorMessage(message, '查看日志', '可见诊断');
@@ -1164,21 +1497,12 @@ function activate(context) {
 	dashboard = new DashboardProvider(stateSnapshot, actions, reportError, setSyncVisible, trace);
 	context.subscriptions.push({ dispose: () => { syncDisposed = true; clearInterval(syncTimer); syncController.abort(); } });
 	context.subscriptions.push(vscode.window.registerWebviewViewProvider('genai-login.session', dashboard, { webviewOptions: { retainContextWhenHidden: false } }), { dispose: () => dashboard.dispose() }, { dispose: stop });
-	syncTimer = setInterval(() => syncSharedState().catch(error => trace(`Shared connection sync failed: code=${transportCode(error)}`)), 2000);
+	syncTimer = setInterval(() => syncSharedState().catch(error => trace(`Shared connection sync failed: code=${transportCode(error)}`)), sharedStatusPollMs);
 	syncTimer.unref?.();
-	return sharedControl.read().then(async value => {
-		controlState = value;
-		if (syncDisposed) return;
-		if (value.mode === 'connecting') {
-			automaticLoginBlocked = true;
-			keepaliveInfo = { state: 'needs-login', lastCheckAt: Date.now() };
-			status('Authentication required; reconnect');
-		}
-		await startListener();
-	}).catch(error => {
+	return startListener().catch(error => {
 		trace(`Local bridge listener unavailable: code=${transportCode(error)}`);
 		void reportError(error);
 	});
 }
-function deactivate() { stopActive?.(); }
+function deactivate() { return stopActive?.(); }
 module.exports = { activate, deactivate };

@@ -3,10 +3,11 @@ function createRequestLifetime(response, parentSignal, idleMs = 0) {
 	const signal = AbortSignal.any([parentSignal, controller.signal]);
 	let timer;
 	let disposed = false;
+	const expire = () => controller.abort(new DOMException('Upstream idle timeout', 'TimeoutError'));
 	const touch = () => {
-		clearTimeout(timer);
-		if (disposed || signal.aborted || idleMs === 0) return;
-		timer = setTimeout(() => controller.abort(new DOMException('Upstream idle timeout', 'TimeoutError')), idleMs);
+		if (idleMs === 0 || disposed || signal.aborted) return;
+		if (timer) { timer.refresh(); return; }
+		timer = setTimeout(expire, idleMs);
 		timer.unref?.();
 	};
 	const cancel = () => {
@@ -23,7 +24,15 @@ function createRequestLifetime(response, parentSignal, idleMs = 0) {
 	if (response.destroyed) cancel();
 	if (signal.aborted) dispose();
 	touch();
-	return { signal, touch, dispose, setIdleTimeout: milliseconds => { idleMs = milliseconds; touch(); } };
+	const setIdleTimeout = milliseconds => {
+		if (idleMs !== milliseconds) {
+			clearTimeout(timer);
+			timer = undefined;
+			idleMs = milliseconds;
+		}
+		touch();
+	};
+	return { signal, touch, dispose, setIdleTimeout };
 }
 
 function waitForSignal(promise, signal) {
@@ -46,19 +55,36 @@ const thinkingFields = [...reasoningFields, ...reasoningMetadata];
 const separatedFields = [...thinkingFields, 'role'];
 const controlFields = new Set([...separatedFields, 'content', 'tool_calls', 'function_call', 'refusal']);
 
-function splitMixedEvent(bytes, onEvent, normalize = true, reasoningByChoice = new Set(), metadataByChoice = new Map(), reasoningIds = new Map()) {
-	const lines = bytes.toString('utf8').split(/\r\n|\r|\n/).filter(Boolean);
-	const dataLines = lines.filter(line => line.startsWith('data:'));
-	const lineLength = lines.reduce((longest, line) => Math.max(longest, line.length), 0);
-	if (!dataLines.length) { if (lineLength > 64 * 1024) onEvent?.(undefined, { dropped: true }); return bytes; }
-	const data = dataLines.map(line => line.slice(line[5] === ' ' ? 6 : 5)).join('\n');
-	if (!data.trim() || data.trim() === '[DONE]') return bytes;
+function hasText(value) { return typeof value === 'string' && value.length > 0; }
+
+function splitMixedEvent(bytes, start, end, singleLineBytes, onEvent, normalize, reasoningByChoice, metadataByChoice, reasoningIds) {
+	const text = bytes.toString('utf8', start, singleLineBytes >= 0 ? start + singleLineBytes : end);
+	let data, lineLength, lines;
+	if (singleLineBytes >= 0 && text.startsWith('data:')) {
+		data = text.slice(text[5] === ' ' ? 6 : 5);
+		lineLength = text.length;
+	} else {
+		lines = text.split(/\r\n|\r|\n/).filter(Boolean);
+		lineLength = 0;
+		const dataLines = [];
+		for (const line of lines) {
+			lineLength = Math.max(lineLength, line.length);
+			if (line.startsWith('data:')) dataLines.push(line.slice(line[5] === ' ' ? 6 : 5));
+		}
+		if (!dataLines.length) {
+			if (lineLength > 64 * 1024) onEvent?.(undefined, { dropped: true });
+			return;
+		}
+		data = dataLines.join('\n');
+	}
+	const trimmed = data.trim();
+	if (!trimmed || trimmed === '[DONE]') return;
 	let event;
 	try { event = JSON.parse(data); }
-	catch { onEvent?.(undefined, { invalid: true, dataLength: data.length, lineLength }); return bytes; }
+	catch { onEvent?.(undefined, { invalid: true, dataLength: data.length, lineLength }); return; }
 	onEvent?.(event, { dataLength: data.length, lineLength });
-	if (!normalize || !Array.isArray(event?.choices)) return bytes;
-	const thinkingChoices = [];
+	if (!normalize || !Array.isArray(event?.choices) || !event.choices.length) return;
+	let thinkingChoices;
 	let choices;
 	for (let index = 0; index < event.choices.length; index++) {
 		const choice = event.choices[index];
@@ -66,25 +92,33 @@ function splitMixedEvent(bytes, onEvent, normalize = true, reasoningByChoice = n
 		let delta = choice.delta ?? {};
 		if (typeof delta !== 'object') continue;
 		const choiceIndex = choice.index ?? 0;
-		const hasReasoningText = reasoningFields.some(field => typeof delta[field] === 'string' && delta[field]);
+		const hasReasoningText = hasText(delta.cot_summary) || hasText(delta.reasoning_text) || hasText(delta.reasoning_content) ||
+			hasText(delta.reasoning) || hasText(delta.thinking);
+		if (!hasReasoningText && !delta.cot_id && !delta.reasoning_opaque && !delta.signature && !reasoningByChoice.has(choiceIndex)) {
+			if (choice.finish_reason) metadataByChoice.delete(choiceIndex);
+			continue;
+		}
 		if (hasReasoningText && !reasoningByChoice.has(choiceIndex)) {
 			metadataByChoice.delete(choiceIndex);
 			reasoningIds.delete(choiceIndex);
 		}
-		const metadata = metadataByChoice.get(choiceIndex) || {};
-		let normalizedDelta;
+		let metadata = metadataByChoice.get(choiceIndex), upstreamId, normalizedDelta;
+		let hasReasoning = hasReasoningText;
 		for (const field of reasoningMetadata) {
-			if (typeof delta[field] !== 'string' || !delta[field]) continue;
-			if (!hasReasoningText && metadata[field] === delta[field]) {
+			const value = delta[field];
+			if (typeof value !== 'string' || !value) continue;
+			// Keep the upstream ID preference: opaque, then cot_id, then signature.
+			if (!upstreamId || field === 'reasoning_opaque') upstreamId = value;
+			if (!hasReasoningText && metadata?.[field] === value) {
 				normalizedDelta ??= { ...delta };
 				delete normalizedDelta[field];
 			} else {
-				metadata[field] = delta[field];
+				hasReasoning = true;
+				metadata ??= {};
+				metadata[field] = value;
 				metadataByChoice.set(choiceIndex, metadata);
 			}
 		}
-		const upstreamId = ['reasoning_opaque', 'cot_id', 'signature']
-			.map(field => delta[field]).find(value => typeof value === 'string' && value);
 		if (upstreamId) reasoningIds.set(choiceIndex, upstreamId);
 		else if (hasReasoningText && reasoningMetadata.every(field => delta[field] == null || delta[field] === '')) {
 			let identifier = reasoningIds.get(choiceIndex);
@@ -101,7 +135,6 @@ function splitMixedEvent(bytes, onEvent, normalize = true, reasoningByChoice = n
 			choices[index] = { ...choice, delta };
 		}
 		if (choice.finish_reason) metadataByChoice.delete(choiceIndex);
-		const hasReasoning = thinkingFields.some(field => typeof delta[field] === 'string' && delta[field]);
 		const hasOutput = Boolean(delta.content || delta.tool_calls?.length || delta.function_call || delta.refusal || choice.finish_reason);
 		if (hasReasoning) {
 			reasoningByChoice.add(choiceIndex);
@@ -118,106 +151,211 @@ function splitMixedEvent(bytes, onEvent, normalize = true, reasoningByChoice = n
 			reasoningByChoice.delete(choiceIndex);
 			reasoningIds.delete(choiceIndex);
 		}
-		if (typeof delta?.content !== 'string' || !delta.content || !thinkingFields.some(field => typeof delta[field] === 'string' && delta[field])) continue;
+		if (!hasReasoning || typeof delta.content !== 'string' || !delta.content) continue;
 		const thinking = {};
 		const content = { ...delta };
 		for (const field of separatedFields) {
 			if (Object.hasOwn(delta, field)) { thinking[field] = delta[field]; delete content[field]; }
 		}
-		thinkingChoices.push({ index: choice.index ?? 0, delta: thinking, finish_reason: null });
+		(thinkingChoices ??= []).push({ index: choice.index ?? 0, delta: thinking, finish_reason: null });
 		choices ??= event.choices.slice();
 		choices[index] = { ...choice, delta: content };
 	}
-	if (!choices) return bytes;
-	const metadata = lines.filter(line => !line.startsWith('data:')).join('\n');
+	if (!choices) return;
+	const metadata = lines?.filter(line => !line.startsWith('data:')).join('\n');
 	const prefix = metadata ? metadata + '\n' : '';
 	choices = choices.filter(choice => choice !== undefined);
-	if (!thinkingChoices.length) return Buffer.from(`${prefix}data: ${JSON.stringify({ ...event, choices })}\n\n`);
+	if (!thinkingChoices) return Buffer.from(`${prefix}data: ${JSON.stringify({ ...event, choices })}\n\n`);
 	const first = { ...event, choices: thinkingChoices };
 	delete first.usage;
 	return Buffer.from(`${prefix}data: ${JSON.stringify(first)}\n\n${prefix}data: ${JSON.stringify({ ...event, choices })}\n\n`);
 }
 
-function createMixedReasoningTransform(onEvent) {
-	const { Transform } = require('node:stream');
+const SSE_HEARTBEAT = Buffer.from(': keep-alive\n\n');
+const UTF8_BOM = Buffer.from('\uFEFF');
+
+function createMixedReasoningTransform(Transform, lifetime, consume, onEvent, heartbeatEnabled) {
 	const reasoningByChoice = new Set();
 	const metadataByChoice = new Map();
 	const reasoningIds = new Map();
-	let parts = [];
+	// Set by the framing scan. An unfinished event can still have another data or metadata line.
+	const noLine = -1, multipleLines = -2;
+	let singleLineBytes = noLine;
+	const rewrite = (bytes, start, end, normalize = true) => splitMixedEvent(bytes, start, end, normalize ? singleLineBytes : noLine,
+		onEvent, normalize, reasoningByChoice, metadataByChoice, reasoningIds);
+	const parts = [];
+	let batches;
 	let size = 0;
 	let passthrough = false;
-	let lineLength = 0;
+	let lineHasBytes = false;
 	let pendingCR = false;
 	let pendingBoundary = false;
 	const limit = 1024 * 1024;
-	return new Transform({
+	const bufferedEvent = () => batches ? Buffer.concat(batches.concat(parts), size) : parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
+	const resetEvent = () => { batches = undefined; parts.length = 0; size = 0; passthrough = false; };
+	let checkingBOM = heartbeatEnabled, bomBytes = 0, sentHeartbeat = false;
+	const monitor = new Transform({
 		transform(chunk, encoding, callback) {
+			lifetime.touch();
+			try { consume(chunk); } catch (error) { callback(error); return; }
+			if (checkingBOM) {
+				// A UTF-8 BOM is valid only at the start of the stream, before comments.
+				let matched = 0;
+				while (matched < chunk.length && bomBytes < UTF8_BOM.length && chunk[matched] === UTF8_BOM[bomBytes]) {
+					matched++;
+					bomBytes++;
+				}
+				if (bomBytes === UTF8_BOM.length) {
+					if (!sentHeartbeat) this.push(UTF8_BOM);
+					chunk = chunk.subarray(matched);
+				} else if (matched === chunk.length) {
+					callback(); return;
+				} else if (bomBytes > matched) {
+					chunk = Buffer.concat([UTF8_BOM.subarray(0, bomBytes - matched), chunk]);
+				}
+				checkingBOM = false;
+			}
+			if (!chunk.length) { callback(); return; }
 			const append = bytes => {
 				if (!bytes.length) return;
 				if (!passthrough && size + bytes.length > limit) {
+					if (batches) for (const batch of batches) this.push(batch);
 					for (const part of parts) this.push(part);
-					parts = []; size = 0; passthrough = true;
+					resetEvent();
+					passthrough = true;
 				}
 				if (passthrough) this.push(bytes);
-				else { parts.push(bytes); size += bytes.length; }
+				else {
+					parts.push(bytes);
+					size += bytes.length;
+					// Keep a fragmented event from retaining one backing buffer per network read.
+					if (parts.length === 256) {
+						(batches ??= []).push(Buffer.concat(parts));
+						parts.length = 0;
+					}
+				}
 			};
 			let start = 0;
-			const finish = () => {
-				if (!passthrough) this.push(splitMixedEvent(parts.length === 1 ? parts[0] : Buffer.concat(parts, size), onEvent, true, reasoningByChoice, metadataByChoice, reasoningIds));
-				else onEvent?.(undefined, { dropped: true });
-				parts = []; size = 0; passthrough = false;
+			let unsent = 0;
+			// Batch adjacent unchanged events from the same upstream chunk.
+			const emit = end => {
+				if (unsent < end) this.push(unsent === 0 && end === chunk.length ? chunk : chunk.subarray(unsent, end));
+				unsent = end;
 			};
-			for (let offset = 0; offset < chunk.length; offset++) {
-				const byte = chunk[offset];
-				if (pendingCR) {
-					pendingCR = false;
-					if (pendingBoundary) {
-						const end = byte === 10 ? offset + 1 : offset;
-						append(chunk.subarray(start, end)); finish(); start = end;
-						pendingBoundary = false;
+			const finish = end => {
+				if (!size && !passthrough && end - start <= limit) {
+					const replacement = rewrite(chunk, start, end);
+					if (replacement) { emit(start); this.push(replacement); unsent = end; }
+				} else {
+					emit(start);
+					append(chunk.subarray(start, end));
+					if (passthrough) onEvent?.(undefined, { dropped: true });
+					else {
+						const event = bufferedEvent();
+						this.push(rewrite(event, 0, event.length) ?? event);
 					}
-					if (byte === 10) continue;
+					resetEvent();
+					unsent = end;
 				}
-				if (byte === 13 || byte === 10) {
-					const boundary = lineLength === 0;
-					lineLength = 0;
-					if (byte === 13) { pendingCR = true; pendingBoundary = boundary; }
-					else if (boundary) {
-						append(chunk.subarray(start, offset + 1));
-						finish(); start = offset + 1;
-					}
-				} else lineLength++;
+				singleLineBytes = noLine;
+				start = end;
+			};
+			let offset = 0;
+			if (pendingCR) {
+				if (chunk[0] === 10) offset = 1;
+				if (pendingBoundary) finish(offset);
+				pendingCR = pendingBoundary = false;
 			}
-			append(chunk.subarray(start));
+			// Keep independent cursors so CR/LF searches never rescan the same range.
+			let cr = chunk.indexOf(13, offset), lf = chunk.indexOf(10, offset);
+			while (cr >= 0 || lf >= 0) {
+				const isCR = cr >= 0 && (lf < 0 || cr < lf);
+				const newline = isCR ? cr : lf;
+				const boundary = newline === offset && !lineHasBytes;
+				if (!boundary) singleLineBytes = singleLineBytes === noLine ? size + newline - start : multipleLines;
+				lineHasBytes = false;
+				offset = newline + 1;
+				if (isCR) {
+					if (offset === chunk.length) {
+						pendingCR = true;
+						pendingBoundary = boundary;
+						break;
+					}
+					if (lf === offset) lf = chunk.indexOf(10, ++offset);
+					cr = chunk.indexOf(13, offset);
+				} else {
+					// A blank LF line immediately after this line closes the event.
+					if (!boundary && chunk[offset] === 10) finish(++offset);
+					lf = chunk.indexOf(10, offset);
+				}
+				if (boundary) finish(offset);
+			}
+			if (offset < chunk.length) lineHasBytes = true;
+			emit(start);
+			if (start < chunk.length) append(start === 0 ? chunk : chunk.subarray(start));
 			callback();
 		},
 		flush(callback) {
-			if (parts.length && !passthrough) this.push(splitMixedEvent(parts.length === 1 ? parts[0] : Buffer.concat(parts, size), onEvent, pendingBoundary, reasoningByChoice, metadataByChoice, reasoningIds));
-			else { if (passthrough) onEvent?.(undefined, { dropped: true }); for (const part of parts) this.push(part); }
-			parts = []; size = 0; passthrough = false;
+			if (checkingBOM && bomBytes) this.push(UTF8_BOM.subarray(0, bomBytes));
+			if (passthrough) onEvent?.(undefined, { dropped: true });
+			else if (size) {
+				const event = bufferedEvent();
+				this.push(rewrite(event, 0, event.length, pendingBoundary) ?? event);
+			}
+			resetEvent();
 			callback();
 		},
 		destroy(error, callback) {
-			if (parts.length && !passthrough) splitMixedEvent(parts.length === 1 ? parts[0] : Buffer.concat(parts, size), onEvent, false);
-			else if (passthrough) onEvent?.(undefined, { dropped: true });
-			parts = []; size = 0; passthrough = false;
+			if (passthrough) onEvent?.(undefined, { dropped: true });
+			else if (size) {
+				const event = bufferedEvent();
+				rewrite(event, 0, event.length, false);
+			}
+			resetEvent();
 			callback(error);
 		}
 	});
+	if (heartbeatEnabled) monitor.sendHeartbeat = () => {
+		// An oversized event can already have been partially written downstream.
+		if (passthrough) return;
+		sentHeartbeat = true;
+		monitor.push(SSE_HEARTBEAT);
+	};
+	return monitor;
 }
 
-async function forwardBody(body, response, lifetime, consume, normalizeMixedReasoning = false, onEvent) {
+async function forwardBody(body, response, lifetime, consume, normalizeMixedReasoning = false, onEvent, { writeHead, heartbeatMs = 0 } = {}) {
 	const { Readable, Transform } = require('node:stream');
-	const { pipeline } = require('node:stream/promises');
-	const monitor = new Transform({
+	const { pipeline, finished } = require('node:stream/promises');
+	const heartbeatEnabled = Boolean(writeHead && normalizeMixedReasoning && heartbeatMs > 0);
+	const monitor = normalizeMixedReasoning ? createMixedReasoningTransform(Transform, lifetime, consume, onEvent, heartbeatEnabled) : new Transform({
 		transform(chunk, encoding, callback) {
 			lifetime.touch();
 			try { consume(chunk); callback(null, chunk); } catch (error) { callback(error); }
 		}
 	});
-	const streams = [Readable.fromWeb(body), monitor];
-	if (normalizeMixedReasoning) streams.push(createMixedReasoningTransform(onEvent));
-	await pipeline(...streams, response, { signal: lifetime.signal });
+	const source = body instanceof Readable ? body : Readable.fromWeb(body);
+	if (!writeHead) {
+		await pipeline(source, monitor, response, { signal: lifetime.signal });
+		return;
+	}
+	// A body chunk or the first heartbeat commits the response headers.
+	const startResponse = () => { if (!response.headersSent) writeHead(); };
+	const heartbeat = heartbeatEnabled ? setTimeout(() => {
+		if (lifetime.signal.aborted || response.destroyed || response.writableEnded || monitor.destroyed || monitor.writableEnded) return;
+		if (!response.writableNeedDrain && !monitor.readableLength) monitor.sendHeartbeat();
+		heartbeat.refresh();
+	}, heartbeatMs) : undefined;
+	heartbeat?.unref();
+	monitor.on('data', () => { startResponse(); heartbeat?.refresh(); });
+	try {
+		// Leave the HTTP response writable after an upstream failure before the first write.
+		await pipeline(source, monitor, response, { signal: lifetime.signal, end: false });
+		startResponse();
+		const done = finished(response, { cleanup: true });
+		response.end();
+		await done;
+	} finally { clearTimeout(heartbeat); }
 }
 
 function createBridgeAdmission({ maxActive = 32, maxQueued = 64, maxBytes = 128 * 1024 * 1024, queueTimeoutMs = 60000 } = {}) {

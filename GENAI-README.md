@@ -1,107 +1,64 @@
 # GENAI Login
 
-User guide for the GENAI Login connection dashboard. For installation, client configuration, development, and licensing, see the [project README](README.md).
+Use your authorized University of Macau UMPASS account with local OpenAI-compatible clients and GitHub Copilot. GENAI Login is an independent community extension, not a university product. It follows the UMPASS and Duo verification flow.
 
-GENAI Login is an independent community extension, not an official University of Macau product. An authorized UMPASS account is required.
+## Install and connect
 
-## Install and Update
+1. Install [GENAI Login](https://marketplace.visualstudio.com/items?itemName=Petalzu.genai-login) in desktop VS Code 1.110 or later. Microsoft Edge must be installed on the client machine. Node.js and npm are not required.
+2. Open **GENAI Login** in the activity bar. Select **账号设置** (**Save account and password**). Credentials and cookies are kept in VS Code SecretStorage, not in your client settings.
+3. For Copilot, run **GENAI Login: Manage Copilot models** and select chat presets for the current Profile. Adding and removing are separate, confirmed operations; a backup is created first. For other clients, set the base URL to `http://127.0.0.1:58379/v1` and the API key to `local-browser-session`. Use your configured port if different.
+4. Send a chat or image request and wait for Duo to connect and return to GENAI. The original request waits for the shared login. Allow enough time in the client; cancelling the request does not cancel another client's login. You can also select **连接 GENAI** to sign in first.
 
-Install [GENAI Login](https://marketplace.visualstudio.com/items?itemName=Petalzu.genai-login) from the official Visual Studio Marketplace. In VS Code's **Extensions** view, search for `@id:Petalzu.genai-login` and select **Install**. Enable **Auto Update** in the extension's management menu to receive subsequent versions in VS Code.
+**待命** means the port is listening, not that you are logged in. Model discovery on standby does not start authentication. The first generation request opens a temporary headless Edge helper to check saved cookies. A valid session skips UMPASS/MFA; otherwise the helper follows the official sign-in flow and closes after verification. If credentials are missing, VS Code prompts for them. Device confirmation is not MFA approval; use the extension only on a trusted machine.
 
-Version 0.0.16 is the final GitHub Release. Future extension updates will be distributed through the Marketplace; source code and issue tracking remain on GitHub.
+## Manage the connection
 
-## Connect
+| Action | Effect |
+| --- | --- |
+| **Disconnect** | Cancels active requests and health checks across participating windows. The listener returns to standby; the next authorized chat or image request can reconnect. Credentials and history are kept. |
+| **Clear saved credentials and session** | Requires confirmation, disconnects, and removes the local credentials and cookies. Does not clear history or revoke the server-side session. |
+| **重新连接** | Retries a blocked or failed session. You do not need to disconnect healthy streams or clear credentials first. |
+| **可见诊断** | Opens visible Edge for troubleshooting. Inspect the current verification step; the diagnostic browser stays open until disconnect. |
 
-1. Open **GENAI Login** in the activity bar.
-2. Select **账号设置**, or run **GENAI Login: Save account and password**, and enter your UMPASS credentials.
-3. Send a request through a configured Copilot GENAI chat model or MCP image tool. The extension connects in the background; manual connection is not required.
-4. Complete any required MFA and wait for the response. If credentials are missing, the first request prompts for them in VS Code.
+Use any up-to-date participating window for these actions. Account prompts appear in the invoking window. Saving or clearing credentials pauses new authentication; cancelling leaves the connection unchanged. If the connection changed while you were entering details, retry from the current state.
 
-Automatic connection and ordinary manual Connect use the same temporary headless Edge flow. Both open the official GENAI home page in a short-lived authentication helper, import saved cookies, and verify the session through the browser network. A valid saved session avoids another UMPASS/MFA login. Node network checks no longer prevent the browser from starting. The helper and Edge close after verification, releasing browser automation dependencies instead of retaining them in VS Code. Only visible diagnostics open a visible browser. MFA approval remains your responsibility.
+## Agents window without an editor
 
-The browser session check has a 30-second deadline, separate from the three-minute login/MFA deadline. Temporary gateway or connection errors receive at most two bounded retries. The original prompt waits for the shared login and is forwarded after verification; another prompt is not needed when login succeeds. If a temporary pre-submission failure remains, the request receives HTTP 503 and Retry-After; subsequent requests do not start another login during the cooldown, which grows from 30 seconds to five minutes and respects longer server Retry-After values. Explicit Connect can retry immediately. Incomplete MFA or a failure after credential submission stops repeated automatic logins until an explicit reconnect. Network failures do not require clearing saved credentials, and persistent service outages cannot be overcome by extending the login timeout.
+In desktop versions with an Agents window, keep the extension enabled in the same Profile and use the same port. Use the Command Palette if there is no activity bar. No open folder or separate background service is needed.
 
-The dashboard initially shows **待命**: the local port is listening, but no login, Edge instance or health checks have started. Selecting **连接 GENAI** or running **GENAI Login: Login and connect** remains available to log in before making a request. Status queries do not trigger authentication. Model discovery while on standby returns the bundled presets locally; it does not log in either.
+One window holds the port. If it closes, an open peer normally detects that at its next two-second check. A peer that observed an active session verifies the saved session without triggering MFA. If verification was interrupted or the saved session is invalid, the new owner listens but returns `401` until you explicitly connect. Requests from the closing window are not replayed. Closing every window stops the service.
 
-When Duo displays a recognized device-confirmation prompt, the extension selects **Yes, this is my device**. This does not approve MFA or guarantee that future temporary browser sessions will be remembered. Use the extension only on a trusted personal device.
+After an update, finish active requests and reload **all** participating editor and Agents windows. Marketplace handles updates; enable **Auto Update** in VS Code if desired. A normal cold start stays on standby, even after a previously connected session.
 
-## Manage the Connection
+## Image generation
 
-- **Disconnect** cancels the shared session, active requests and session checks in all participating windows without deleting saved credentials or history. A lightweight local listener remains on standby without logging in. The next authorized chat or image request connects automatically, including after reloads or opening new windows.
-- **Clear saved credentials and session** requires confirmation, disconnects the bridge, and removes saved credentials and cookies. Usage history remains; the server-side session is not revoked.
-- **Manage Copilot models** adds or removes presets in the current Profile. Addition and deletion are separate operations; unchecking a model during addition does not delete it. Configuration changes require confirmation and create a backup.
+Direct clients can send a `prompt`, optional `size` (default `1024x1024`) and `n` (1–6) to `/v1/images/generations` with `model: qwen-image-2.1`. The platform selects the actual engine. The bridge returns `data[].b64_json` with a 20 MiB limit on decoded image data per request. The seven Copilot presets are for chat.
 
-Any up-to-date window can connect, recover, disconnect, start visible diagnostics, update credentials or clear the shared session. All windows using the same extension storage and port synchronize the same status and sanitized diagnostic logs, including while their dashboards are hidden. Account input and clear confirmation appear in the invoking window. Saving credentials or confirming a clear pauses the shared connection and blocks new authentication during the update; cancelling input leaves the connection unchanged. If the connection changes while a prompt is open, retry the operation instead of overwriting the newer session. Model configuration uses the current Profile; port and other application settings remain available from every window.
+The built-in drawing MCP was removed in 0.0.28. Previously saved images remain in `generated-images` in the extension data directory.
 
-## Agents Window Without an Editor
+## Session health
 
-On desktop VS Code versions that provide an Agents window (verified with 1.145.0), GENAI Login can start there without an editor window or an open folder. Keep the extension enabled in the same Profile and use the same bridge port. Setup and connection commands remain available through the Command Palette; the editor's GENAI Login dashboard does not need to be open. No experimental extension settings are required.
+While connected, only the window that owns the bridge port sends session checks. A healthy session normally gets one check after two idle minutes (30 per hour), or one every five minutes during continuous activity (12 per hour). Standby sends zero. Known token expiry can bring a check forward. Routine check failures back off from 30 seconds to five minutes. A gateway or transport failure on a user request can trigger one shared recovery check with faster backoff. Reconnect reuses a recent verified session and respects the scheduled retry. A confirmed `401` can start authentication.
 
-After installing an update, reload all participating editor and Agents windows. Allow the Agents window to finish starting before closing the editor. If the editor owned the bridge, the Agents window takes over after the next background check (normally within about two seconds), with additional time to verify a saved connected session. Requests already running in the closing window may be interrupted and are not replayed. A cold Agents-only startup stays on standby until the first chat/image request; it does not start MFA just because the window opened. Closing all editor and Agents windows still stops the bridge.
+For a quiet streaming chat, the bridge sends an SSE comment to the local client every 15 seconds once the upstream has returned successful SSE headers. These comments generate zero upstream HTTP requests. With the default `idleTimeoutSeconds` of `0`, the bridge continues waiting for headers or data. Upstream and client timeouts still apply. A stream that actually breaks reports the interruption and leaves any partial output with the client.
 
-## Image Generation with MCP
+When a generation returns `429`, `502`, `503`, or `504`, or the connection fails before response headers arrive, the bridge defers new requests for that model and endpoint. `Retry-After` reports the remaining cooldown, using the later deadline when the provider supplies two retry hints. A `429` also postpones background session checks (30 seconds when the provider gives no delay). One unsent request per affected model and endpoint can wait through up to 30 seconds of cooldown. Longer provider delays are returned in both the error message and `Retry-After`. A local cooldown reports `429` for a provider rate limit and `502` for a gateway or connection failure. The original provider response retains its status and body.
 
-1. Keep a desktop VS Code editor or Agents window with GENAI Login enabled open. Saving credentials once is recommended; there is no need to connect manually before using the tool.
-2. Select **添加绘画 MCP** in the dashboard, or run **GENAI Login: Add Qwen Image 2.1 drawing MCP server**. Repeating the command does not create duplicate servers.
-3. In Copilot **Agent** mode, select a tool-capable chat model and enable `generate_image` from **GENAI / Qwen Image 2.1** in the tools picker. Accept any VS Code server trust or tool-call approval prompts.
-4. Ask Copilot to draw an image. The tool accepts a text `prompt`, optional `size` such as `1024x1024`, and `n` from 1 to 6. It returns image previews and the paths of the original files saved on the local VS Code machine.
-
-The server is embedded in GENAI Login and registered through VS Code's native MCP API. No Node.js/npm, ImageForge installation, API-key prompt or manual `mcp.json` edit is required. The command only enables `genai-login.imageMcp.enabled` in user settings; existing MCP servers are unchanged. Disable this setting to stop advertising the drawing server.
-
-The tool requests the local `/v1/images/generations` endpoint with the fixed model `qwen-image-2.1`. The platform's configured image engine determines the actual model used. Files are saved in the extension's local data directory under `generated-images`; they remain until manually deleted. Remote-SSH agents receive previews, but returned local paths are not paths on the remote host. Copy files explicitly when a remote workspace needs them.
-
-The first request automatically reuses the saved session or starts a background login. Concurrent chat and image requests share the login. Allow enough time in the MCP client's request timeout to complete MFA; cancelling a request does not cancel other clients' login. The extension cannot receive requests if it is disabled or all desktop VS Code windows are closed.
-
-Image models are not offered by **Manage Copilot models**. They do not need to be registered as chat models to be used through MCP. An OpenAI Images-compatible client can use the same endpoint directly.
-
-Existing external tools such as ImageForge can still use `provider: openai`, `base_url: http://127.0.0.1:58379/v1`, `api_key: local-browser-session`, and `model: qwen-image-2.1`. Their MCP process must run on the bridge machine. Use the configured port if it differs from the default.
-
-The image endpoint returns inline `data[].b64_json`, with at most six files and 20 MiB of image data per request. Image requests are counted without invented token usage.
-
-## Session Health
-
-The dashboard displays session health, the next scheduled check, and known expiry information. Successful request activity reduces redundant checks. During healthy operation, checks run after two idle minutes or at least once every five minutes. Temporary failures use backoff and respect server rate limits.
-
-Health checks cannot extend a fixed token lifetime. Expired authentication triggers one shared login that may require MFA. Temporary failures before credential submission allow at most two recovery retries with backoff and Retry-After; new requests receive HTTP 503 during the cooldown instead of starting more logins. Rejected credentials, incomplete MFA, failures after credential submission, and exhausted retries stop automatic login attempts. Select **重新连接** to retry without disconnecting active streams or resetting usage. Already-started streams are not automatically replayed.
-
-If three consecutive session checks fail because of gateway or connection errors, the extension may try the same browser entry used by manual reconnect once per outage. A successful health check or new authenticated request resets this allowance. Forbidden responses, rate limits and responses carrying Retry-After do not trigger this fallback; persistent platform outages still require the service to recover.
-
-Hiding the dashboard does not stop connection synchronization or session checks. If the window currently holding the bridge closes, another open window that observed the active connection takes over after the background check and verifies the saved session without starting MFA. If the saved session is missing or invalid, select **连接 GENAI** to verify explicitly. Requests already running in the closing window can be interrupted and are never automatically replayed. Finish active requests before upgrading or reloading, and reload every participating window to use the installed version. Closing all desktop windows stops the bridge. Reopening starts on standby even if the previous connection was active; the first chat or image request, or an explicit connection command, starts authentication.
+If a generation fails and two consecutive session checks also find the gateway unavailable, the waiting request gives the existing session checks up to five minutes in total, including its model cooldown. A successful check or reauthentication lets it try the model once. If checks are still unavailable at the deadline, it can make one attempt when the model is eligible. Cancelling the request or disconnecting the bridge cancels the wait. A request already sent to the provider can have generated output even after a socket reset, so the bridge does not replay it on a transport or gateway failure.
 
 ## Troubleshooting
 
-### Login Stalls
+| Symptom | What to do |
+| --- | --- |
+| Login stalls, or verification requires attention (`401`) | Select **连接 GENAI** and wait for Duo to return to GENAI. If the page stalls, use **可见诊断** to see where verification is waiting. |
+| Duo MFA connection fails | The bridge checks the saved session when available. Retry the model request after it recovers. If the session is rejected, restore network access to Duo, select **重新连接** or **连接 GENAI**, and wait for the verification redirect. |
+| Temporary upstream failure (`503`, `no healthy upstream`) or rate limit (`429`) | Wait for `Retry-After` before retrying the affected model. A healthy session can coexist with an unavailable model provider. If a stream was interrupted, review its partial output before resending. |
+| Local bridge busy or queue timed out (`503`) | Wait for an active request or cancel an unused stream. Defaults: 32 active, 64 waiting, 128 MiB reserved for request bodies and a 60-second queue deadline. Increasing limits does not increase university quotas. See [settings](README.md#settings). |
+| Port in use or remote client cannot connect | Check the local port, not the SSH host's loopback. If another application owns it, change `genai-login.port`, reload participating windows, and update client URLs. Do not expose or forward the port to untrusted networks. |
+| Cookie-storage warning | Live requests may continue, but a later reload may require sign-in. Clearing credentials is not a remedy for a temporary network error. |
 
-Run **GENAI Login: Diagnose login in visible Edge** or select **可见诊断** in any participating window. An existing ordinary connection switches to one visible diagnostic login; no manual disconnect is required. Inspect the visible browser for verification, consent, or error pages. Diagnostic Edge remains open until disconnect; the login deadline is three minutes. Reload all participating windows after an upgrade so shared diagnostic and account actions use the same protocol.
+For diagnostics, open **View > Output > GENAI Login**. Share only sanitized stages or transport codes, never passwords, cookies, callback URLs or conversation content.
 
-Open **View > Output** and select **GENAI Login** for sanitized authentication stages and transport error codes. Do not share authentication callback URLs, passwords, cookies, or tokens.
+## Usage and cost estimates
 
-### Port Is Occupied
-
-Other up-to-date GENAI windows using the same port synchronize automatically and can control the same connection. If a different application occupies the port, change **genai-login.port**, reload participating windows, and update client URLs. Only one bridge can listen on a given port.
-
-### Upstream or Session Errors
-
-Temporary service errors do not necessarily indicate expired credentials. Allow the scheduled health retry, or retry the client request after service recovers. If a response was partially delivered, review its content before retrying.
-
-Browser login starts at the GENAI home page and selects its UMPASS sign-in button. Temporary gateway failures are retried at most twice before credentials are submitted. An explicit **连接 GENAI** can also reopen the home page if the saved-session check repeatedly fails. An existing connection permits one bounded browser recovery after three consecutive unavailable checks, subject to the session-health limits above. A persistent `no healthy upstream` page is a platform gateway failure, not a password error or evidence of a new login URL.
-
-Session verification interrupted by an identity-page navigation waits for the callback instead of aborting the login. A browser-network probe failure is logged as `BROWSER_SESSION_TRANSPORT` and retried at most twice within the session-check deadline, without restarting the browser or resubmitting credentials. These safeguards do not eliminate upstream connection resets or guarantee that a different device's network and MFA will succeed.
-
-A cookie-storage warning means the current session may continue, but reconnecting after a reload can require a new login. Failed initial verification blocks automatic login retries; use **连接 GENAI** after checking credentials or MFA. For a failed existing connection, select **重新连接** directly; disconnecting first is no longer required. The dashboard distinguishes a temporary health failure, a scheduled login retry and a verification failure requiring your attention.
-
-### Busy Bridge or Queue Timeout
-
-The bridge defaults to 32 active requests, 64 waiting requests and a 128 MiB request-body reservation budget. Waiting requests do not read their full bodies until admitted. When the queue is full or its 60-second deadline expires, the client receives HTTP `503` with `Retry-After`; this is local overload, not proof that your login expired. Cancelling a request removes it from the queue without cancelling shared MFA or other streams.
-
-The settings `genai-login.maxConcurrentRequests`, `genai-login.maxQueuedRequests`, `genai-login.maxBufferedRequestMiB` and `genai-login.queueTimeoutSeconds` control these limits. Reload participating windows after changing them. The body budget is not a total memory cap, and larger limits cannot bypass the platform's quotas. Upstream retry hints are forwarded so clients can respect server-requested delays; partially delivered responses and image requests are not automatically replayed.
-
-### Remote Clients Cannot Connect
-
-The bridge listens on the VS Code client machine. A process running on a Remote-SSH host cannot reach it through that host's `127.0.0.1`. Use a client on the local machine; do not expose the bridge to untrusted networks.
-
-## Usage and Cost Estimates
-
-Token statistics use usage data reported by GENAI. Requests without usage are counted without an invented token estimate. Disconnecting or clearing credentials does not reset history.
-
-Cost estimates are reference values, not GENAI charges. Model rates and cache assumptions are documented in [PRICING.md](PRICING.md).
+Requests count even when GENAI provides no usable token counts. Unknown usage is not estimated; images have no invented tokens. Per-window history survives disconnects and credential clearing. [Reference costs](PRICING.md) are estimates, not university charges. See the [project README](README.md) for configuration and development.
