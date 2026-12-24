@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GENAI Login",
+  "version": "0.0.1",
+  "identifier": "com.petalzu.genai-login",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "GENAI Login",
+        "create": false,
+        "decorations": false,
+        "center": true,
+        "width": 980,
+        "height": 680,
+        "minWidth": 360,
+        "minHeight": 480,
+        "resizable": true
+      }
+    ],
+    "security": { "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'; object-src 'none'; base-uri 'none'" }
+  },
+  "bundle": {
+    "active": true,
+    "icon": ["icons/icon.ico"],
+    "targets": "all",
+    "category": "Utility",
+    "shortDescription": "GENAI Login cross-platform gateway"
+  }
+}

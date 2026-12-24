@@ -1,0 +1,20 @@
+[package]
+name = "genai-login-gui"
+version = "0.0.1"
+description = "GENAI Login Tauri desktop client"
+authors = ["Petalzu"]
+edition = "2021"
+
+[lib]
+name = "genai_login_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+genai-login-gateway = { path = "../.." }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"

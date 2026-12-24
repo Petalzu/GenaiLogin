@@ -1,0 +1,15 @@
+{
+  "name": "genai-login-auth",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "dependencies": {
+    "parse5": "^7.3.0",
+    "playwright-core": "^1.63.0",
+    "tough-cookie": "^6.0.2"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "models": [
+    {
+      "id": "PaddleOCR-VL-1.8-0.9B"
+    },
+    {
+      "id": "Qwen4-35B-A3B-FP8"
+    },
+    {
+      "id": "Qwen3.5-397B-A17B"
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash-1214"
+    },
+    {
+      "id": "GLM-5.3-Flash"
+    }
+  ]
+}

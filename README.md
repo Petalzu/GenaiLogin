@@ -1,68 +1,71 @@
-# GENAI Login
+# GENAI Login · Local gateway
 
-A desktop VS Code extension that connects local OpenAI-compatible clients to the University of Macau's [GENAI service](https://chat.genai.um.edu.mo). This is an independent community project. It requires an authorized UMPASS account, uses the university's UMPASS and Duo verification flow, and is subject to the service's usage policies.
+[Standalone gateway](https://github.com/Petalzu/GenaiLogin/tree/main) · [VS Code](https://github.com/Petalzu/GenaiLogin/tree/vscode) · [DeepSeek Harness](https://github.com/Petalzu/GenaiLogin/tree/deepseek-harness)
 
-[User guide](GENAI-README.md) | [Pricing reference](PRICING.md) | [Changelog](CHANGELOG.md) | [MIT license](LICENSE)
+An independent community desktop app and command-line reverse proxy for the University of Macau GENAI service. Connect local OpenAI-compatible clients without running an editor. Use an authorized UMPASS account and complete Duo verification. This project is unaffiliated with the university.
 
-## Quick start
+## Choose a branch
 
-1. Install [GENAI Login by Petalzu](https://marketplace.visualstudio.com/items?itemName=Petalzu.genai-login) in desktop VS Code 1.110 or later. Install Microsoft Edge on the same machine. Node.js and npm are not required for users.
-2. Open **GENAI Login** and choose **Save account and password**. For Copilot, run **GENAI Login: Manage Copilot models** to add [chat presets](genai-models.json) to the current Profile. Changes require confirmation and create a backup.
-3. Send a request and wait for Duo to connect and return to GENAI. The first request waits for authentication; concurrent requests share the same login. To connect ahead of time, run **GENAI Login: Login and connect**.
+| Branch | What runs | Default loopback port |
+| --- | --- | --- |
+| [main](https://github.com/Petalzu/GenaiLogin/tree/main) | Rust gateway and Tauri desktop app | 58379 |
+| [vscode](https://github.com/Petalzu/GenaiLogin/tree/vscode) | VS Code extension with Copilot integration | 58379 |
+| [deepseek-harness](https://github.com/Petalzu/GenaiLogin/tree/deepseek-harness) | DeepSeek-only Harness plugin | 58380 |
 
-For other clients, set the **base URL** to `http://127.0.0.1:58379/v1` (use your configured port) and the **API key** to `local-browser-session`.
+Each checkout is self-contained. If you run the VS Code bridge too, set one of the listeners to a different port. The extension's release history is on [vscode](https://github.com/Petalzu/GenaiLogin/blob/vscode/CHANGELOG.md).
 
-| Endpoint | Behavior |
+## Quick start on Windows
+
+Version 0.0.1 is a development build. Install Rust with the MSVC toolchain, Visual Studio C++ Build Tools and Windows SDK, Node.js 24 with npm, Microsoft Edge and WebView2. Run these commands from the repository root.
+
+```sh
+npm ci --prefix gateway/auth
+npm ci --prefix gateway/gui
+npm run package:windows --prefix gateway/gui
+```
+
+Find the MSI and NSIS installers in `gateway/gui/src-tauri/target/release/bundle/`. Keep Node.js on PATH and Edge installed on the machine running the app. The Windows packages include the authentication scripts and their npm dependencies. The desktop app has not been validated on Linux or macOS.
+
+1. Open **GENAI Login**. **待命** means the local listener is ready. If the listener fails to start, check for a port conflict and restart the app.
+2. Open **UMPASS 账号**, save your credentials to the system keyring and select **连接 GENAI**. Complete Duo when prompted.
+3. Use **复制地址** to copy the Base URL into your client. The default is `http://127.0.0.1:58379/v1`. Use `local-browser-session` as the compatibility key. List available IDs with the models endpoint.
+4. **断开** returns to standby and keeps the saved session. Closing the window leaves the listener in the system tray and releases the WebView. Click the tray icon or start the program again to restore it. Choose **退出网关** to stop the app and its own gateway. A separately started CLI process keeps running.
+
+## Background mode
+
+Start `genai-login-gui.exe --background` to run without opening a window. In **账号与设置** you can opt into silent startup at sign-in. Run `genai-login-gui.exe --quit` to exit the running desktop instance. Quitting interrupts active requests.
+
+## CLI and API
+
+For a development session install the auth dependencies above, then run the following in separate terminals. The password prompt reads from the terminal.
+
+```sh
+cargo run --locked --manifest-path gateway/Cargo.toml -- credentials set YOUR_UMPASS_USERNAME
+cargo run --locked --manifest-path gateway/Cargo.toml -- serve
+```
+
+```sh
+curl -H "Authorization: Bearer local-browser-session" http://127.0.0.1:58379/v1/models
+```
+
+The CLI supports `--port`, `status`, `connect`, `disconnect`, `credentials clear` and `autostart status`. For a custom CLI port, pass the same port to control commands. A standalone release binary expects the `auth/` directory beside it, or an absolute path to the trusted helper in `GENAI_LOGIN_AUTH_HELPER`.
+
+| Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/models` | Lists bundled presets on standby without logging in; uses the upstream list when connected. |
-| `POST /v1/chat/completions` | Forwards chat, including streaming responses, tool calls and reported usage. Cancelling a client stops its request, not another client's login or stream. |
-| `POST /v1/images/generations` | Returns `data[].b64_json`; at most six images and 20 MiB of decoded image data per request. |
+| GET /v1/models | Local [model catalog](gateway/models.json), available in standby |
+| POST /v1/chat/completions | JSON or streaming chat |
+| POST /v1/images/generations | Image generation |
 
-The [image API](GENAI-README.md#image-generation) is available to direct clients. Marketplace handles updates; 0.0.16 was the final GitHub Release.
+The listener is for trusted local clients. The shared compatibility key is public. Never expose this port externally. Real login and upstream model availability require separate verification.
 
-## Operation and limits
+[Architecture](gateway/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT](LICENSE)
 
-- The bridge runs on the VS Code **client** machine, including during Remote-SSH sessions. It accepts authenticated loopback requests, rejects browser origins, and must not be exposed to untrusted networks. Its fixed compatibility key does not protect against other local programs.
-- One editor or Agents window owns the port. Other windows in the same Profile can control it. An open peer can verify a saved session on handover; if the owner closed during MFA, reconnect explicitly. Closing every window stops the service. Reload all participating windows after an update.
-- After 30 minutes with no active or queued client requests, the bridge stops background checks and returns to standby. The next chat or image request can reconnect. This is independent of the per-request `idleTimeoutSeconds` setting.
-- Standby does not start Edge or read credentials. Credentials and cookies use VS Code SecretStorage; clearing them does not revoke the upstream session. Partial generations are not replayed automatically. See [session health and troubleshooting](GENAI-README.md#session-health) for cooldowns, retry hints and recovery.
-- History uses independent per-window records. Missing usage is unknown, not zero; reference costs are not bills. Non-streaming responses over 2 MiB still reach the client, but their JSON is not parsed for usage.
+## Windows signing
 
-### Settings
+Local builds are unsigned. Windows can display an unknown publisher warning. Do not turn off system security settings. For a trusted Windows x64 build, install the Windows SDK signing tools, make SignTool available on PATH, and use a code signing certificate already trusted by the target systems. After installing both sets of npm dependencies above, use PowerShell 7 from the repository root.
 
-All keys below are prefixed with `genai-login.`. Reload participating windows after changing the port or admission limits; update client URLs after a port change.
+```powershell
+./gateway/gui/scripts/package-signed.ps1 -Thumbprint $env:GENAI_SIGN_THUMBPRINT -TimestampUrl $env:GENAI_TIMESTAMP_URL
+```
 
-| Key | Default | Meaning |
-| --- | ---: | --- |
-| `port` | `58379` | Loopback port (1024-65535). |
-| `idleTimeoutSeconds` | `0` | Upstream inactivity timeout for new requests; 0 disables it. Paused during authentication. |
-| `maxConcurrentRequests` | `32` | Active requests, including login waits and streaming. |
-| `maxQueuedRequests` | `64` | FIFO waiting slots; excess requests receive `503` with `Retry-After`. |
-| `maxBufferedRequestMiB` | `128` | Request-body reservation, including assembly copies; not a process memory cap. Individual uploads are limited to 20 MiB. |
-| `queueTimeoutSeconds` | `60` | Maximum wait for admission, separate from login and upstream timeouts. |
-
-## Development
-
-Use Node.js 24 and npm. Install dependencies with `npm ci` and keep the Playwright runtime assets external when bundling. The production entry is `dist/extension.js`; edit source files, not generated bundles.
-
-| Area | Source |
-| --- | --- |
-| Listener, activation, cross-window control | [extension.js](extension.js), [shared-control.js](shared-control.js) |
-| Authentication, cookies and Edge helper | [auth.js](auth.js), [browser-auth.js](browser-auth.js), [auth-forms.js](auth-forms.js) |
-| Forwarding, cancellation and admission | [bridge-stream.js](bridge-stream.js), [upstream.js](upstream.js) |
-| Usage, history and dashboard | [stats.js](stats.js), [dashboard.js](dashboard.js) |
-| Client configuration | [copilot-config.js](copilot-config.js), [copilot-models.js](copilot-models.js) |
-
-| Command | What it checks |
-| --- | --- |
-| `npm run lint` | Source, test and build scripts; warnings fail the check. |
-| `npm run build` | Production bundles and third-party notices. |
-| `npm test` | Lint, build, Node unit and loopback integration tests, intercepted Edge flows and VS Code extension-host tests. |
-| `npm run bench` | Build and measure large JSON inspection and eight concurrent SSE streams. Reports warm medians and verifies streamed bytes and usage; no university traffic or timing threshold. |
-| `node test/sidebar.bench.cjs --paced` | After building, measure simulated file operations for 128 historical windows, 64 burst requests and 8 spaced requests. Check restored usage and measure synchronous dashboard updates in headless Edge. Omit `--paced` for a quick run. |
-
-Set `GENAI_BENCH_DIST` to compare a saved build with the current one. Dashboard timings exclude layout and paint. Window records are written atomically after a 40 ms batching window. The derived history cache is refreshed after 30 seconds of pending changes and revalidated when history loads. Normal shutdown flushes pending writes immediately.
-
-Test files run serially so desktop fixtures do not compete for startup; concurrency tests still issue parallel requests. Set `GENAI_TEST_VSCODE_PATH` to a local VS Code executable supporting `--agents` to include the installed-fixture editor/Agents handover test. `GENAI_TEST_EXTENSION_PATH` optionally points it to a prepared beta fixture. Set `GENAI_TEST_AGENTS=1` for `npx --no-install vscode-test` to run the host suite in an empty Agents window. Host tests use isolated data and an available loopback port. The browser fixtures do not verify live university availability or MFA.
-
-For [issues](https://github.com/Petalzu/GenaiLogin/issues), include the extension and VS Code versions, expected behavior and sanitized diagnostics. Never include credentials, cookies, callback URLs or conversation content.
+The script uses the current user's personal certificate store, checks the selected certificate, stages a signed gateway, and requests Tauri signing and timestamping for the GUI and installers. It requires a valid signature and timestamp for all four outputs. Keep signing keys outside this repository. A valid signature identifies the publisher but does not guarantee SmartScreen reputation.
