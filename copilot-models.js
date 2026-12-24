@@ -1,6 +1,8 @@
 const { parse, modify, applyEdits, parseTree, findNodeAtLocation, createScanner, SyntaxKind } = require('jsonc-parser');
 
 const catalog = require('./genai-models.json');
+const retiredIds = ['DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017', 'gemma-4-31B-it', 'gpt-oss-120b', 'GLM-OCR', 'Qwen3.8-27B'];
+const removablePresets = [...catalog.models, ...retiredIds.map(id => ({ id, name: `GENAI / ${id}` }))];
 
 function readConfig(text) {
 	const errors = [];
@@ -56,8 +58,8 @@ function removableModels(config, endpoint) {
 	config.forEach((provider, providerIndex) => {
 		if (!Array.isArray(provider?.models)) return;
 		provider.models.forEach((model, modelIndex) => {
-			if (model && sameEndpoint(model.url, endpoint) && (catalog.models.some(known => known.id === model.id || known.name === model.name || known.id === model.name) ||
-				model.id === 'DeepSeek-V4.1-Flash' || ['DeepSeek-V4.1-Flash', 'GENAI / DeepSeek-V4.1-Flash'].includes(model.name))) {
+			if (model && sameEndpoint(model.url, endpoint) &&
+				removablePresets.some(known => known.id === model.id || known.name === model.name || known.id === model.name)) {
 				entries.push({ providerIndex, modelIndex, id: model.id, name: model.name || model.id });
 			}
 		});

@@ -24,6 +24,24 @@ test('untrusted destinations are refused before fetch', async () => {
     await assert.rejects(new Session().request('http://websso.um.edu.mo'), /Untrusted/);
     await assert.rejects(new Session().request('https://chat.genai.um.edu.mo:25'), /Untrusted/);
 });
+test('session setup errors discard unread upstream bodies', async () => {
+    const session = new Session();
+    const rejection = new Error('Cookie write failed');
+    session.jar.setCookie = async () => { throw rejection; };
+    let destroyed = false;
+    await assert.rejects(session.request('https://chat.genai.um.edu.mo/', { fetch: async () => ({
+        headers: new Headers({ 'set-cookie': 'token=dummy; Path=/' }),
+        readable: { destroy() { destroyed = true; } },
+        get body() { assert.fail('unread native responses should not allocate a web stream'); }
+    }) }), rejection);
+    assert.equal(destroyed, true);
+
+    let cancelled = false;
+    await assert.rejects(session.request('https://chat.genai.um.edu.mo/', { fetch: async () => new Response(
+        new ReadableStream({ cancel() { cancelled = true; } }),
+        { status: 302, headers: { location: 'https://[' } }) }), { code: 'ERR_INVALID_URL' });
+    assert.equal(cancelled, true);
+});
 test('rejected credentials are submitted only once', async () => {
     let posts = 0;
     const session = { valid: async () => false, request: async (url, options) => {

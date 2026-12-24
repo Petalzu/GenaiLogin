@@ -14,8 +14,10 @@ function createRequestLifetime(response, parentSignal, idleMs = 0) {
 		if (!response.writableFinished) controller.abort(new DOMException('Client disconnected', 'AbortError'));
 	};
 	const dispose = () => {
+		if (disposed) return;
 		disposed = true;
 		clearTimeout(timer);
+		timer = undefined;
 		response.off('close', cancel);
 		signal.removeEventListener('abort', dispose);
 	};
@@ -347,7 +349,8 @@ async function forwardBody(body, response, lifetime, consume, normalizeMixedReas
 		heartbeat.refresh();
 	}, heartbeatMs) : undefined;
 	heartbeat?.unref();
-	monitor.on('data', () => { startResponse(); heartbeat?.refresh(); });
+	const onData = () => { startResponse(); heartbeat?.refresh(); };
+	monitor.on('data', onData);
 	try {
 		// Leave the HTTP response writable after an upstream failure before the first write.
 		await pipeline(source, monitor, response, { signal: lifetime.signal, end: false });
@@ -355,50 +358,58 @@ async function forwardBody(body, response, lifetime, consume, normalizeMixedReas
 		const done = finished(response, { cleanup: true });
 		response.end();
 		await done;
-	} finally { clearTimeout(heartbeat); }
+	} finally {
+		clearTimeout(heartbeat);
+		monitor.off('data', onData);
+	}
 }
 
 function createBridgeAdmission({ maxActive = 32, maxQueued = 64, maxBytes = 128 * 1024 * 1024, queueTimeoutMs = 60000 } = {}) {
 	let active = 0, reservedBytes = 0;
-	const queue = [];
+	const queue = new Set(); // Insertion order preserves FIFO with constant-time cancellation.
 	const busy = code => Object.assign(new Error(code === 'BRIDGE_QUEUE_TIMEOUT' ? 'GENAI bridge queue timed out; retry later.' : 'GENAI bridge is busy; retry later.'), { code });
+	const canGrant = bytes => active < maxActive && reservedBytes + bytes <= maxBytes;
 	const drain = () => {
-		while (queue.length && active < maxActive && reservedBytes + queue[0].bytes <= maxBytes) queue.shift().grant();
+		for (const entry of queue) {
+			if (!canGrant(entry.bytes)) break;
+			queue.delete(entry);
+			entry.grant();
+		}
+	};
+	const grant = bytes => {
+		active++;
+		reservedBytes += bytes;
+		let released = false, retained = bytes;
+		return { bytes, shrink(value) {
+			if (released || !Number.isSafeInteger(value) || value < 0 || value >= retained) return;
+			reservedBytes -= retained - value; retained = value; drain();
+		}, release() {
+			if (released) return;
+			released = true; active--; reservedBytes -= retained; drain();
+		} };
 	};
 	return {
 		acquire(bytes, signal) {
 			signal.throwIfAborted();
 			if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > maxBytes) return Promise.reject(busy('BRIDGE_BUSY'));
+			if (!queue.size && canGrant(bytes)) return Promise.resolve(grant(bytes));
+			if (queue.size >= maxQueued) return Promise.reject(busy('BRIDGE_BUSY'));
 			return new Promise((resolve, reject) => {
-				let timer;
 				const cleanup = () => { clearTimeout(timer); signal.removeEventListener('abort', abort); };
 				const remove = error => {
-					const index = queue.indexOf(entry);
-					if (index < 0) return;
-					queue.splice(index, 1); cleanup(); reject(error); drain();
+					if (!queue.delete(entry)) return;
+					cleanup(); reject(error); drain();
 				};
 				const abort = () => remove(signal.reason);
-				const entry = { bytes, grant() {
-					cleanup(); active++; reservedBytes += bytes;
-					let released = false, retained = bytes;
-					resolve({ bytes, shrink(value) {
-						if (released || !Number.isSafeInteger(value) || value < 0 || value >= retained) return;
-						reservedBytes -= retained - value; retained = value; drain();
-					}, release() {
-						if (released) return;
-						released = true; active--; reservedBytes -= retained; drain();
-					} });
-				} };
-				if (!queue.length && active < maxActive && reservedBytes + bytes <= maxBytes) return entry.grant();
-				if (queue.length >= maxQueued) return reject(busy('BRIDGE_BUSY'));
-				queue.push(entry);
+				const entry = { bytes, grant() { cleanup(); resolve(grant(bytes)); } };
+				queue.add(entry);
 				signal.addEventListener('abort', abort, { once: true });
-				timer = setTimeout(() => remove(busy('BRIDGE_QUEUE_TIMEOUT')), queueTimeoutMs);
+				const timer = setTimeout(() => remove(busy('BRIDGE_QUEUE_TIMEOUT')), queueTimeoutMs);
 				timer.unref?.();
 				if (signal.aborted) abort();
 			});
 		},
-		snapshot: () => ({ active, queued: queue.length, reservedBytes, maxActive, maxQueued, maxBytes })
+		snapshot: () => ({ active, queued: queue.size, reservedBytes, maxActive, maxQueued, maxBytes })
 	};
 }
 

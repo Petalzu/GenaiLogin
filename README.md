@@ -24,6 +24,7 @@ The [image API](GENAI-README.md#image-generation) is available to direct clients
 
 - The bridge runs on the VS Code **client** machine, including during Remote-SSH sessions. It accepts authenticated loopback requests, rejects browser origins, and must not be exposed to untrusted networks. Its fixed compatibility key does not protect against other local programs.
 - One editor or Agents window owns the port. Other windows in the same Profile can control it. An open peer can verify a saved session on handover; if the owner closed during MFA, reconnect explicitly. Closing every window stops the service. Reload all participating windows after an update.
+- After 30 minutes with no active or queued client requests, the bridge stops background checks and returns to standby. The next chat or image request can reconnect. This is independent of the per-request `idleTimeoutSeconds` setting.
 - Standby does not start Edge or read credentials. Credentials and cookies use VS Code SecretStorage; clearing them does not revoke the upstream session. Partial generations are not replayed automatically. See [session health and troubleshooting](GENAI-README.md#session-health) for cooldowns, retry hints and recovery.
 - History uses independent per-window records. Missing usage is unknown, not zero; reference costs are not bills. Non-streaming responses over 2 MiB still reach the client, but their JSON is not parsed for usage.
 
@@ -58,6 +59,9 @@ Use Node.js 24 and npm. Install dependencies with `npm ci` and keep the Playwrig
 | `npm run build` | Production bundles and third-party notices. |
 | `npm test` | Lint, build, Node unit and loopback integration tests, intercepted Edge flows and VS Code extension-host tests. |
 | `npm run bench` | Build and measure large JSON inspection and eight concurrent SSE streams. Reports warm medians and verifies streamed bytes and usage; no university traffic or timing threshold. |
+| `node test/sidebar.bench.cjs --paced` | After building, measure simulated file operations for 128 historical windows, 64 burst requests and 8 spaced requests. Check restored usage and measure synchronous dashboard updates in headless Edge. Omit `--paced` for a quick run. |
+
+Set `GENAI_BENCH_DIST` to compare a saved build with the current one. Dashboard timings exclude layout and paint. Window records are written atomically after a 40 ms batching window. The derived history cache is refreshed after 30 seconds of pending changes and revalidated when history loads. Normal shutdown flushes pending writes immediately.
 
 Test files run serially so desktop fixtures do not compete for startup; concurrency tests still issue parallel requests. Set `GENAI_TEST_VSCODE_PATH` to a local VS Code executable supporting `--agents` to include the installed-fixture editor/Agents handover test. `GENAI_TEST_EXTENSION_PATH` optionally points it to a prepared beta fixture. Set `GENAI_TEST_AGENTS=1` for `npx --no-install vscode-test` to run the host suite in an empty Agents window. Host tests use isolated data and an available loopback port. The browser fixtures do not verify live university availability or MFA.
 

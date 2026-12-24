@@ -2,20 +2,28 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { browserLogin } = require(process.env.GENAI_BROWSER_MODULE || '../browser-auth');
 const fs = require('node:fs');
+const path = require('node:path');
 const vm = require('node:vm');
-const { Session, ORIGIN } = require('../auth');
+const { Session, ORIGIN } = require(process.env.GENAI_AUTH_MODULE || '../auth');
 
-function isolatedHarness(mode) {
+function isolatedHarness(mode, abortSignal = AbortSignal) {
     const children = [];
     const modulePath = process.env.GENAI_BROWSER_MODULE || require.resolve('../browser-auth');
-    const authPath = require('node:path').join(require('node:path').dirname(modulePath), 'auth.js');
-    const source = fs.readFileSync(require.resolve('../browser-auth'), 'utf8');
+    const moduleDirectory = path.dirname(modulePath);
+    const authPath = path.join(moduleDirectory, 'auth.js');
+    const source = fs.readFileSync(modulePath, 'utf8');
     const setup = `
         const Module = require('node:module');
         const load = Module._load;
         const mode = ${JSON.stringify(mode)};
         const { Session, ORIGIN } = require(${JSON.stringify(authPath)});
-        Session.prototype.valid = async function () { return (await this.jar.getCookieString(ORIGIN)).includes('worker-token'); };
+        Session.prototype.valid = async function () {
+            const hasToken = (await this.jar.getCookieString(ORIGIN)).includes('worker-token');
+            if (mode === 'deferred' && hasToken) {
+                throw Object.assign(new Error('verification transport failure'), { code: 'BROWSER_SESSION_TRANSPORT' });
+            }
+            return hasToken;
+        };
         Module._load = function (name, parent, isMain) {
             if (name !== 'playwright-core') return load.call(this, name, parent, isMain);
             const { chromium } = load.call(this, name, parent, isMain);
@@ -23,11 +31,36 @@ function isolatedHarness(mode) {
                 const browser = await chromium.launch(options);
                 process.on('message', message => {
                     if (message.type === 'test-close-browser') void browser.close();
+                    if (message.type === 'test-return-to-umpass') {
+                        void browser.contexts()[0].pages()[0].goto('https://websso.um.edu.mo/mfa-wait').catch(() => {});
+                    }
                 });
+                if (mode === 'deferred') {
+                    const closeBrowser = browser.close.bind(browser);
+                    const closure = Promise.withResolvers();
+                    process.on('message', message => {
+                        if (message.type === 'test-release-closure') closure.resolve();
+                    });
+                    browser.close = async () => { await closeBrowser(); await closure.promise; };
+                }
                 const newContext = browser.newContext.bind(browser);
                 browser.newContext = async () => {
                     const context = await newContext();
                     await context.route('**/*', route => {
+                        if (mode === 'mfa-stalled') {
+                            const url = new URL(route.request().url());
+                            const umpass = 'https://websso.um.edu.mo';
+                            const duo = 'https://api-1234abcd.duosecurity.com';
+                            const html = body => route.fulfill({ contentType: 'text/html', body });
+                            if (url.origin === ORIGIN) return html('<form action="' + umpass + '"><button>Continue with UMPASS</button></form>');
+                            if (url.origin === umpass && route.request().method() === 'POST') {
+                                return html('<script>location.href=' + JSON.stringify(duo) + ';</script>');
+                            }
+                            if (url.origin === umpass && url.pathname === '/') {
+                                return html('<form method="post"><input name="UserName"><input name="Password" type="password"><button id="submitButton">Sign in</button></form>');
+                            }
+                            return html('<p>Waiting for verification</p>');
+                        }
                         if (mode === 'failure') return route.abort('failed');
                         if (mode === 'unavailable') return route.fulfill({ status: 503, contentType: 'text/plain', headers: { 'retry-after': '60' }, body: 'unavailable' });
                         return route.fulfill({ contentType: 'text/html; charset=utf-8',
@@ -47,10 +80,10 @@ function isolatedHarness(mode) {
         children.push(child);
         return child;
     };
-    const sandbox = { module: { exports: {} }, __filename: modulePath, AbortController, AbortSignal, URL, Buffer,
+    const sandbox = { module: { exports: {} }, __filename: modulePath, AbortController, AbortSignal: abortSignal, URL, Buffer,
         process,
         require: name => name === 'node:child_process' ? { fork: launchChild } :
-            require(name.startsWith('./') ? '../' + name.slice(2) : name) };
+            require(name.startsWith('./') ? path.resolve(moduleDirectory, name) : name) };
     vm.runInNewContext(source, sandbox);
     return { login: sandbox.module.exports.browserLogin, children };
 }
@@ -86,6 +119,44 @@ test('isolated Edge login returns cookies and releases the Playwright process af
         assert.ok(traces.includes('Temporary Edge closed'));
         assert.ok(!Object.keys(require.cache).some(path => path.includes('playwright-core')));
     } finally { for (const child of harness.children) if (child.exitCode === null) child.kill(); }
+});
+
+test('isolated Edge hands off the new session for verification before browser cleanup finishes', { timeout: 20000 }, async () => {
+    const harness = isolatedHarness('deferred');
+    const session = new Session();
+    const traces = [];
+    let deferred = 0;
+    try {
+        await assert.rejects(harness.login(session, {}, AbortSignal.timeout(15000), message => traces.push(message), undefined, false, true,
+            { force: true, onVerificationDeferred: () => { deferred++; } }), { code: 'BROWSER_SESSION_TRANSPORT' });
+        const child = harness.children[0];
+        assert.equal(deferred, 1);
+        assert.equal(await session.jar.getCookieString(ORIGIN), 'token=worker-token');
+        assert.equal(child.exitCode, null);
+        assert.ok(!traces.includes('Browser session verified'));
+        const exited = new Promise(resolve => child.once('close', resolve));
+        child.send({ type: 'test-release-closure' });
+        assert.equal(await exited, 0);
+        assert.ok(traces.includes('Temporary Edge closed'));
+    } finally { for (const child of harness.children) if (child.exitCode === null) child.kill(); }
+});
+
+test('browser verification defers only a changed token with a temporary failure', async () => {
+    for (const [token, status, expected] of [['new', 503, true], ['saved', 503, false], ['new', 403, false]]) {
+        const session = new Session();
+        await session.jar.setCookie('token=saved; Secure; Path=/', ORIGIN);
+        session.valid = async () => { throw Object.assign(new Error('verification unavailable'), {
+            code: 'SESSION_UNAVAILABLE', status, retryAfterMs: 30000
+        }); };
+        const page = { on() {}, goto: async () => {}, url: () => `${ORIGIN}/`, locator: () => ({}) };
+        const context = { addCookies: async () => {}, newPage: async () => page,
+            cookies: async () => [{ name: 'token', value: token, domain: 'chat.genai.um.edu.mo', path: '/', sameSite: 'Lax', expires: -1 }] };
+        const launcher = { launch: async () => ({ newContext: async () => context, close: async () => {} }) };
+        let deferred = false;
+        await assert.rejects(browserLogin(session, {}, AbortSignal.timeout(2000), () => {}, launcher, false, true,
+            { force: true, onVerificationDeferred: () => { deferred = true; } }), { code: 'SESSION_UNAVAILABLE', status });
+        assert.equal(deferred, expected);
+    }
 });
 
 test('isolated diagnostic browser and process are released by idempotent close', { timeout: 20000 }, async () => {
@@ -130,6 +201,48 @@ test('isolated login cancellation and navigation failures terminate processes wi
             assert.equal(await session.jar.getCookieString(ORIGIN), '');
         } finally { controller.abort(); for (const child of harness.children) if (child.exitCode === null) child.kill(); }
     }
+});
+
+test('isolated MFA deadline survives worker cleanup and differs from caller cancellation', { timeout: 35000 }, async context => {
+    for (const source of ['login deadline', 'caller cancellation']) await context.test(source, { timeout: 15000 }, async subtest => {
+        const deadline = new AbortController();
+        const caller = new AbortController();
+        const reason = new DOMException('Cancelled by caller', 'AbortError');
+        const harness = isolatedHarness('mfa-stalled', {
+            any: signals => AbortSignal.any(signals),
+            timeout: milliseconds => milliseconds === 180000 ? deadline.signal : AbortSignal.timeout(milliseconds)
+        });
+        const traces = [];
+        let visitedDuo = false;
+        const session = new Session();
+        try {
+            const signal = AbortSignal.any([caller.signal, subtest.signal]);
+            const login = harness.login(session, { username: 'test', password: 'dummy' }, signal, message => {
+                traces.push(message);
+                if (message.startsWith('Waiting for Duo')) {
+                    visitedDuo = true;
+                    harness.children[0].send({ type: 'test-return-to-umpass' });
+                } else if (visitedDuo && message === 'Waiting for UMPASS / MFA') {
+                    if (source === 'login deadline') deadline.abort(new DOMException('Login deadline', 'TimeoutError'));
+                    else caller.abort(reason);
+                }
+            }, undefined, false, true, { force: true });
+            if (source === 'login deadline') await assert.rejects(login, { code: 'MFA_TIMEOUT', name: 'TimeoutError', retryAuthentication: false });
+            else await assert.rejects(login, error => error === reason);
+            const code = source === 'login deadline' ? 'MFA_TIMEOUT' : 'AbortError';
+            assert.ok(traces.includes('Browser login failed: phase=mfa code=' + code));
+            assert.equal(traces.filter(message => message.startsWith('Submitting credentials once')).length, 1);
+            assert.ok(traces.includes('Temporary Edge closed'));
+            assert.equal(harness.children[0].exitCode, 0);
+            assert.equal(await session.jar.getCookieString(ORIGIN), '');
+        } catch (error) {
+            subtest.diagnostic(traces.join('\n'));
+            throw error;
+        } finally {
+            caller.abort();
+            for (const child of harness.children) if (child.exitCode === null && child.signalCode === null) child.kill();
+        }
+    });
 });
 
 test('isolated authentication errors preserve recovery safety, status and Retry-After', { timeout: 20000 }, async context => {
@@ -384,9 +497,14 @@ test('identity diagnostics log route categories without authentication parameter
     };
     let checks = 0;
     const browser = { close: async () => {}, newContext: async () => ({ newPage: async () => page, cookies: async () => [{ name: 'token', value: secret, domain: 'chat.genai.um.edu.mo', path: '/', sameSite: 'Lax', expires: -1 }] }) };
-    await browserLogin({ valid: async () => ++checks > 1, jar: { setCookie: async () => {} } }, {}, undefined, message => traces.push(message), { launch: async () => browser });
-    assert.ok(traces.includes('Authentication navigation: host=login.um.edu.mo route=required-action'));
-    assert.ok(traces.includes('Authentication response: host=login.um.edu.mo route=required-action status=400'));
-    assert.ok(traces.includes('Authentication navigation failed: host=login.um.edu.mo route=required-action code=ERR_CONNECTION_RESET'));
-    assert.ok(!traces.some(message => message.includes(secret) || message.includes('private-realm')));
+    for (const headless of [true, false]) {
+        traces.length = 0;
+        checks = 0;
+        await browserLogin({ valid: async () => ++checks > 1, jar: { setCookie: async () => {} } }, {}, undefined,
+            message => traces.push(message), { launch: async () => browser }, false, headless);
+        assert.equal(traces.includes('Authentication navigation: host=login.um.edu.mo route=required-action'), !headless);
+        assert.ok(traces.includes('Authentication response: host=login.um.edu.mo route=required-action status=400'));
+        assert.ok(traces.includes('Authentication navigation failed: host=login.um.edu.mo route=required-action code=ERR_CONNECTION_RESET'));
+        assert.ok(!traces.some(message => message.includes(secret) || message.includes('private-realm')));
+    }
 });

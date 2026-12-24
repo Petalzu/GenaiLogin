@@ -2,6 +2,12 @@ const { Cookie, CookieJar, MemoryCookieStore } = require('tough-cookie');
 const ORIGIN = 'https://chat.genai.um.edu.mo';
 const HOSTS = new Set(['chat.genai.um.edu.mo', 'login.um.edu.mo', 'websso.um.edu.mo']);
 const sessionWrites = new WeakMap();
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
+function isSignInRedirect(url) {
+    return url.protocol === 'https:' && HOSTS.has(url.host) &&
+        (url.origin !== ORIGIN || /^\/(?:auth|oauth\/oidc\/login)\/?$/.test(url.pathname));
+}
 
 class VersionedCookieStore extends MemoryCookieStore {
     revision = {};
@@ -142,11 +148,15 @@ function createSessionPersistence(session, secrets, isCurrent, onState = () => {
     return { save, flush: () => pending || Promise.resolve() };
 }
 
+async function discardResponse(response) {
+    if (response.readable) response.readable.destroy();
+    else await response.body?.cancel();
+}
+
 class Session {
-    constructor(saved, trace = () => {}) {
+    constructor(saved) {
         const store = new VersionedCookieStore();
         this.jar = saved ? CookieJar.fromJSON(saved, store) : new CookieJar(store);
-        this.trace = trace;
     }
     expiresAt() {
         const token = this.jar.getCookiesSync(ORIGIN, { expire: false }).find(cookie => cookie.key === 'token');
@@ -171,24 +181,20 @@ class Session {
         for (let count = 0; count < 20; count++) {
             if (current.protocol !== 'https:' || !HOSTS.has(current.host)) throw new Error('Untrusted authentication destination');
             const headers = { ...options.headers, Cookie: await jar.getCookieString(current.href) };
-            this.trace(`HTTP ${method} ${current.hostname}`);
-            let response;
+            const response = await (options.fetch || fetch)(current, { method, body, headers, redirect: 'manual', signal: options.signal || AbortSignal.timeout(120000), dispatcher: options.dispatcher });
+            let next;
             try {
-                response = await (options.fetch || fetch)(current, { method, body, headers, redirect: 'manual', signal: options.signal || AbortSignal.timeout(120000), ...(options.dispatcher ? { dispatcher: options.dispatcher } : {}) });
+                const setCookies = response.headers.getSetCookie?.() || [];
+                for (const cookie of setCookies) await jar.setCookie(cookie, current.href);
+                const location = response.headers.get('location');
+                if (!redirectStatuses.has(response.status) || !location) return response;
+                next = new URL(location, current);
+                if (options.checkSession && isSignInRedirect(next)) return response;
             } catch (error) {
-                const code = error.cause?.code || (typeof error.code === 'string' ? error.code : error.name);
-                this.trace(`Transport failure: ${/^[A-Za-z0-9_]+$/.test(code) ? code : 'UNKNOWN'}`);
+                await discardResponse(response).catch(() => {});
                 throw error;
             }
-            this.trace(`HTTP status ${response.status}`);
-            const setCookies = typeof response.headers.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
-            for (const cookie of setCookies) await jar.setCookie(cookie, current.href);
-            const location = response.headers.get('location');
-            if (![301, 302, 303, 307, 308].includes(response.status) || !location) return response;
-            const next = new URL(location, current);
-            if (options.checkSession && next.protocol === 'https:' && HOSTS.has(next.host) &&
-                (next.origin !== ORIGIN || /^\/(?:auth|oauth\/oidc\/login)\/?$/.test(next.pathname))) return response;
-            await response.body?.cancel();
+            await discardResponse(response);
             if (response.status === 303 || ([301, 302].includes(response.status) && method === 'POST')) { method = 'GET'; body = undefined; }
             if (body && next.origin !== current.origin) throw new Error('Cross-origin POST redirect refused');
             current = next;
@@ -198,14 +204,11 @@ class Session {
     async valid(signal, fetch) {
         const response = await this.request(`${ORIGIN}/api/v1/auths/`, { signal, checkSession: true, ...(fetch ? { fetch } : {}) });
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
-        await response.body?.cancel();
+        await discardResponse(response);
         if (response.ok && contentType.includes('application/json')) return true;
         if (response.status === 401) return false;
-        if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.get('location')) {
-            const next = new URL(response.headers.get('location'), response.url || ORIGIN);
-            if (next.protocol === 'https:' && HOSTS.has(next.host) &&
-                (next.origin !== ORIGIN || /^\/(?:auth|oauth\/oidc\/login)\/?$/.test(next.pathname))) return false;
-        }
+        const location = response.headers.get('location');
+        if (redirectStatuses.has(response.status) && location && isSignInRedirect(new URL(location, response.url || ORIGIN))) return false;
         if (response.ok && contentType.includes('text/html') && response.url &&
             ['login.um.edu.mo', 'websso.um.edu.mo'].includes(new URL(response.url).hostname)) return false;
         throw Object.assign(new Error('Session check temporarily unavailable'), {
@@ -254,4 +257,4 @@ async function login(session, credentials, signal, trace = () => {}) {
     }
     throw new Error('Authentication step limit exceeded');
 }
-module.exports = { Cookie, Session, createKeepaliveSchedule, createSessionPersistence, retryAfterMilliseconds, forms, ORIGIN, login };
+module.exports = { Cookie, Session, discardResponse, createKeepaliveSchedule, createSessionPersistence, retryAfterMilliseconds, forms, ORIGIN, login };

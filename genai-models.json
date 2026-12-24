@@ -5,32 +5,8 @@
 	"apiType": "chat-completions",
 	"models": [
 		{
-			"id": "gemma-4-31B-it",
-			"name": "GENAI / gemma-4-31B-it",
-			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
-			"url": "http://127.0.0.1:58379/v1/chat/completions",
-			"toolCalling": true,
-			"vision": true,
-			"thinking": false,
-			"maxInputTokens": 147232,
-			"maxOutputTokens": 32768
-		},
-		{
-			"id": "gpt-oss-120b",
-			"name": "GENAI / gpt-oss-120b",
-			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
-			"url": "http://127.0.0.1:58379/v1/chat/completions",
-			"toolCalling": true,
-			"vision": false,
-			"thinking": true,
-			"supportsReasoningEffort": ["low", "medium", "high"],
-			"reasoningEffortFormat": "chat-completions",
-			"maxInputTokens": 98304,
-			"maxOutputTokens": 32768
-		},
-		{
-			"id": "GLM-OCR",
-			"name": "GENAI / GLM-OCR",
+			"id": "PaddleOCR-VL-1.8-0.9B",
+			"name": "GENAI / PaddleOCR-VL-1.8-0.9B",
 			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
 			"url": "http://127.0.0.1:58379/v1/chat/completions",
 			"toolCalling": false,
@@ -40,17 +16,17 @@
 			"maxOutputTokens": 32768
 		},
 		{
-			"id": "Qwen3.8-27B",
-			"name": "GENAI / Qwen3.8-27B",
+			"id": "Qwen4-35B-A3B-FP8",
+			"name": "GENAI / Qwen4-35B-A3B-FP8",
 			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
 			"url": "http://127.0.0.1:58379/v1/chat/completions",
 			"toolCalling": true,
 			"vision": true,
 			"thinking": true,
-			"supportsReasoningEffort": ["none", "low", "medium", "xhigh"],
+			"supportsReasoningEffort": ["none", "low", "high", "xhigh"],
 			"reasoningEffortFormat": "chat-completions",
-			"maxInputTokens": 196608,
-			"maxOutputTokens": 65536
+			"maxInputTokens": 917504,
+			"maxOutputTokens": 131072
 		},
 		{
 			"id": "Qwen3.5-397B-A17B",
@@ -64,8 +40,8 @@
 			"maxOutputTokens": 65536
 		},
 		{
-			"id": "DeepSeek-V4.1-Flash-1017",
-			"name": "GENAI / DeepSeek-V4.1-Flash-1017",
+			"id": "DeepSeek-V4.1-Flash-1214",
+			"name": "GENAI / DeepSeek-V4.1-Flash-1214",
 			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
 			"url": "http://127.0.0.1:58379/v1/chat/completions",
 			"toolCalling": true,
@@ -91,9 +67,8 @@
 		}
 	],
 	"settings": {
-		"gpt-oss-120b": { "reasoningEffort": "high" },
-		"Qwen3.8-27B": { "reasoningEffort": "xhigh" },
-		"DeepSeek-V4.1-Flash-1017": { "reasoningEffort": "max" },
+		"Qwen4-35B-A3B-FP8": { "reasoningEffort": "xhigh" },
+		"DeepSeek-V4.1-Flash-1214": { "reasoningEffort": "max" },
 		"GLM-5.3-Flash": { "reasoningEffort": "max" }
 	}
 }

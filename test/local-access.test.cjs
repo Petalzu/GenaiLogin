@@ -32,7 +32,7 @@ function connectionHarness(options = {}) {
         window: {
             createOutputChannel: () => ({ ...disposable, appendLine: message => traces.push(message), show() {} }),
             registerWebviewViewProvider: (name, value) => { provider = value; return disposable; },
-            showInformationMessage: async message => { notices.push(message); }, showErrorMessage: async () => {},
+            showInformationMessage: async message => { notices.push(message); }, showErrorMessage: options.showError || (async () => {}),
             showWarningMessage: options.confirm || (async () => undefined),
             showInputBox: options.input || (() => assert.fail('unexpected credential input'))
         },
@@ -62,8 +62,8 @@ function connectionHarness(options = {}) {
             this.savedSession = savedSession;
             this.jar = { toJSON: () => ({ cookies: [{ key: 'token', value: 'dummy' }] }), setCookie: async () => {} };
         }
-        valid(signal, fetch) { return options.valid ? options.valid(signal, fetch) : Promise.resolve(true); }
-        request(url, settings) { return options.request ? options.request(url, settings) : Promise.resolve(new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })); }
+        valid(signal, fetch) { return options.valid ? options.valid(signal, fetch, this) : Promise.resolve(true); }
+        request(url, settings) { return options.request ? options.request(url, settings, this) : Promise.resolve(new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })); }
     }
     const secrets = {
         get: options.get || (async key => saved.get(key)),
@@ -89,6 +89,8 @@ function connectionHarness(options = {}) {
                 return { ...control, createSharedControl: (directory, port) => control.createSharedControl(options.fileSystem ? undefined : directory, port),
                     requestSharedState: async () => { throw new Error('no other owner'); } };
             }
+            if (name === './stats') return require(process.env.GENAI_STATS_MODULE || '../stats');
+            if (name === './dashboard') return require(process.env.GENAI_DASHBOARD_MODULE || '../dashboard');
             if (name === './auth') return { ...require(process.env.GENAI_AUTH_MODULE || '../auth'), Session };
             if (name === './browser-auth') return { browserLogin: async (...args) => { loginCalls.push(args); return options.login?.(...args); } };
             if (name === './bridge-stream') {
@@ -114,7 +116,8 @@ function connectionHarness(options = {}) {
         poll: async () => { await Promise.all([...intervals].map(timer => timer.callback())); },
         snapshot: () => provider.getState(),
         deactivate: () => sandbox.module.exports.deactivate(),
-        flushHistory: () => loaded.includes('./stats') ? require('../stats').createHistory(globalState).flush() : Promise.resolve(),
+        reloadHistory: () => require(process.env.GENAI_STATS_MODULE || '../stats').createHistory(globalState).reload(),
+        flushHistory: () => loaded.includes('./stats') ? require(process.env.GENAI_STATS_MODULE || '../stats').createHistory(globalState).flush() : Promise.resolve(),
         dispose: () => { for (const item of subscriptions) item.dispose(); }
     };
 }
@@ -153,7 +156,7 @@ async function sharedWindows(context, mode) {
         await Promise.all(windows.map(window => window.ready));
         await nextTurn();
         await Promise.all(windows.map(window => window.flushHistory()));
-        await fs.promises.rm(directory, { recursive: true, force: true });
+        await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     });
     return {
         control,
@@ -423,6 +426,36 @@ test('bridge byte reservations bound unknown-length uploads independently of act
     } finally { releaseUpload(); harness.dispose(); }
 });
 
+test('fragmented uploads preserve exact bytes and never forward unfilled or excessive declared data', async () => {
+    const bodies = [];
+    const harness = connectionHarness({ request: async (_, options) => {
+        bodies.push(options.body);
+        return new Response('{}', { headers: { 'content-type': 'application/json' } });
+    } });
+    try {
+        await harness.ready;
+        await harness.action('connect');
+        const body = Buffer.from(JSON.stringify({ model: 'fixture', messages: [{ content: '内容'.repeat(12000) }] }));
+        for (const [declared, status] of [[body.length, 200], [undefined, 200], [body.length + 1, 400], [body.length - 1, 413]]) {
+            const exchange = chatExchange();
+            if (declared !== undefined) exchange.request.headers['content-length'] = String(declared);
+            exchange.request[Symbol.asyncIterator] = async function* () {
+                for (let i = 0; i < body.length; i += 1021) yield body.subarray(i, i + 1021);
+            };
+            const finished = new Promise(resolve => exchange.response.once('finish', resolve));
+            harness.servers[0].handle(exchange.request, exchange.response);
+            await finished;
+            await nextTurn();
+            assert.equal(exchange.response.status, status);
+            assert.equal(harness.snapshot().bridge.reservedBytes, 0);
+        }
+        assert.equal(bodies.length, 2);
+        assert.ok(bodies.every(value => value.equals(body)));
+        assert.equal(harness.snapshot().modelUsage[0].name, 'fixture');
+        assert.equal(harness.snapshot().modelUsage[0].requests, 2);
+    } finally { harness.dispose(); }
+});
+
 test('oversized declared bodies are refused before authentication or body reads', async () => {
     const harness = connectionHarness({ get: () => assert.fail('oversized requests must not read secrets') });
     try {
@@ -565,9 +598,9 @@ test('first generation completes while the history scan is blocked', { timeout: 
 
 test('cold browser connection defers the transport and concurrent forwards reuse one dispatcher', async () => {
     let created = 0;
-    const dispatchers = [];
+    const dispatchers = [], destroyed = [];
     const harness = connectionHarness({ deferDashboard: true, upstream: {
-        Agent: class { constructor() { created++; } async destroy() {} }
+        Agent: class { constructor() { created++; } async destroy() { destroyed.push(this); } }
     }, request: async (_url, options) => {
         dispatchers.push(options.dispatcher);
         return Response.json({});
@@ -575,7 +608,7 @@ test('cold browser connection defers the transport and concurrent forwards reuse
     const send = async () => {
         const exchange = chatExchange();
         const finished = new Promise(resolve => exchange.response.once('finish', resolve));
-        harness.servers[0].handle(exchange.request, exchange.response);
+        harness.servers.at(-1).handle(exchange.request, exchange.response);
         await finished;
         assert.equal(exchange.response.status, 200);
     };
@@ -591,6 +624,61 @@ test('cold browser connection defers the transport and concurrent forwards reuse
         assert.equal(dispatchers.length, 2);
         assert.ok(dispatchers[0]);
         assert.equal(dispatchers[0], dispatchers[1]);
+        assert.deepEqual(destroyed, []);
+        assert.ok(!harness.traces.some(line => /Proxy (?:completed|formatting)/.test(line)));
+        await harness.action('disconnect');
+        assert.deepEqual(destroyed, [dispatchers[0]]);
+        await harness.action('connect');
+        await send();
+        assert.equal(created, 2);
+        assert.notEqual(dispatchers[2], dispatchers[0]);
+        await harness.deactivate();
+        assert.deepEqual(destroyed, [dispatchers[0], dispatchers[2]]);
+    } finally { harness.dispose(); }
+});
+
+test('a late keepalive probe cannot reopen the upstream pool after disconnect', { timeout: 4000 }, async () => {
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let opened = 0, fetched = 0;
+    const harness = connectionHarness({ upstream: {
+        Agent: class { constructor() { opened++; } async destroy() {} },
+        fetch: async () => { fetched++; return Response.json({}); }
+    }, valid: async (signal, fetch) => {
+        entered.resolve();
+        await resume.promise;
+        await fetch(new URL('https://chat.genai.um.edu.mo/api/v1/auths/'), { signal });
+        return true;
+    } });
+    try {
+        await harness.ready;
+        await harness.action('connect');
+        const checking = harness.timers.at(-1).callback();
+        await entered.promise;
+        await harness.action('disconnect');
+        resume.resolve();
+        await checking;
+        assert.equal(opened, 0);
+        assert.equal(fetched, 0);
+    } finally { resume.resolve(); harness.dispose(); }
+});
+
+test('identical upstream errors are throttled and response details stay out of the log', async () => {
+    let now = 100000, status = 403;
+    const privateDetail = 'fixture-private-response';
+    const harness = connectionHarness({ now: () => now, request: async () => new Response(privateDetail, { status }) });
+    try {
+        await harness.ready;
+        for (let i = 0; i < 2; i++) await beginRecoveryChat(harness).finished;
+        assert.equal(harness.traces.filter(line => line.includes('Upstream request rejected: status=403')).length, 1);
+        status = 400;
+        await beginRecoveryChat(harness).finished;
+        assert.ok(harness.traces.some(line => line.includes('Upstream request rejected: status=400')));
+        now += 60000;
+        status = 403;
+        await beginRecoveryChat(harness).finished;
+        assert.equal(harness.traces.filter(line => line.includes('Upstream request rejected: status=403')).length, 2);
+        assert.ok(!harness.traces.some(line => line.includes(privateDetail)));
     } finally { harness.dispose(); }
 });
 
@@ -904,23 +992,34 @@ test('initial automatic failures cool down across requests and retry after the d
     }
 });
 
-test('initial automatic connection cooldown grows to five minutes without background MFA', async () => {
-    let now = Date.now();
+test('initial DNS failures back off and automatically reconnect without another request', async () => {
+    let now = Date.now(), available = false, forwarded = 0;
     const harness = connectionHarness({ now: () => now, login: async () => {
-        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
-    } });
+        if (!available) throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+    }, request: async () => { forwarded++; return Response.json({ ok: true }); } });
     try {
         await harness.ready;
+        const first = beginRecoveryChat(harness);
+        await first.finished;
+        assert.equal(first.response.status, 503);
+        assert.equal(first.response.headers['retry-after'], '30');
         for (const seconds of [30, 60, 120, 240, 300, 300]) {
-            const exchange = chatExchange();
-            const finished = new Promise(resolve => exchange.response.once('finish', resolve));
-            harness.servers[0].handle(exchange.request, exchange.response); await finished;
-            assert.equal(exchange.response.status, 503);
-            assert.equal(exchange.response.headers['retry-after'], String(seconds));
+            const timer = harness.timers.at(-1);
+            assert.equal(timer.cancelled, undefined);
+            assert.equal(timer.milliseconds, seconds * 1000);
+            assert.equal(harness.snapshot().keepalive.nextCheckAt, now + seconds * 1000);
             now += seconds * 1000;
+            available = harness.loginCalls.length === 6;
+            await timer.callback();
         }
-        assert.equal(harness.loginCalls.length, 6);
-        assert.ok(harness.timers.every(timer => timer.cancelled));
+        assert.equal(harness.loginCalls.length, 7);
+        assert.ok(harness.loginCalls.every(args => !args[5] && args[6]));
+        assert.equal(harness.snapshot().connection, 'connected');
+        assert.equal(forwarded, 0);
+        const next = beginRecoveryChat(harness);
+        await next.finished;
+        assert.equal(next.response.status, 200);
+        assert.equal(forwarded, 1);
     } finally { harness.dispose(); }
 });
 
@@ -958,13 +1057,19 @@ test('initial server cooldown survives Connect, Diagnostics and a transition to 
             await harness.ready;
             if (explicit) await harness.action('connect');
             else assert.equal((await chat()).status, 503);
+            assert.equal(harness.timers.at(-1).milliseconds, 90000);
+            await harness.timers.at(-1).callback(); // An early wake must reschedule the same deadline.
+            const scheduledRetry = harness.timers.at(-1);
             for (const action of ['connect', 'diagnose', 'disconnect', 'connect']) await harness.action(action);
+            assert.equal(scheduledRetry.cancelled, true);
             now += 89000;
             const waiting = await chat();
             assert.equal(waiting.status, 503);
             assert.equal(waiting.headers['retry-after'], '1');
             assert.equal(harness.loginCalls.length, 1);
             now += 1000;
+            await scheduledRetry.callback(); // Even a queued callback from before Disconnect is stale.
+            assert.equal(harness.loginCalls.length, 1);
             assert.equal((await chat()).status, 200);
             assert.equal(harness.loginCalls.length, 2);
         } finally { harness.dispose(); }
@@ -1032,6 +1137,20 @@ test('initial verification failure blocks repeated MFA until an explicit connect
             assert.equal(harness.snapshot().connection, 'connected');
         } finally { harness.dispose(); }
     }
+});
+
+test('a rejected headless Connect cannot cause another credential submission from a chat', async () => {
+    const harness = connectionHarness({ login: async () => {
+        throw Object.assign(new Error('Credentials rejected'), { code: 'CREDENTIALS_REJECTED', retryAuthentication: false });
+    } });
+    try {
+        await harness.action('connect');
+        assert.equal(harness.snapshot().keepalive.state, 'needs-login');
+        const chat = beginRecoveryChat(harness);
+        await chat.finished;
+        assert.equal(chat.response.status, 401);
+        assert.equal(harness.loginCalls.length, 1);
+    } finally { harness.dispose(); }
 });
 
 test('disconnect cancels the pending initial headless verification without reconnecting later', async () => {
@@ -1389,6 +1508,96 @@ test('any window can start visible diagnostic through the shared owner', { timeo
     await second.poll();
     assert.equal(second.traces.length, records);
     await first.action('disconnect');
+});
+
+test('a visible dashboard coalesces a burst of usage but disconnect refreshes immediately', async () => {
+    const harness = connectionHarness({ dashboardVisible: true });
+    try {
+        await harness.ready;
+        await harness.action('connect');
+        await nextTurn();
+        const count = harness.messages.length;
+        for (let i = 0; i < 8; i++) await beginRecoveryChat(harness).finished;
+        await nextTurn();
+        const usageTimers = () => harness.timers.filter(timer => !timer.cancelled && timer.milliseconds === 32);
+        assert.equal(harness.messages.length, count);
+        assert.equal(usageTimers().length, 1);
+        usageTimers()[0].callback();
+        await nextTurn();
+        assert.equal(harness.messages.length, count + 1);
+        assert.equal(harness.messages.at(-1).requests, 8);
+        assert.equal(harness.messages.at(-1).modelUsage[0].requests, 8);
+        assert.equal(harness.messages.at(-1).bridge.active, 0);
+        await beginRecoveryChat(harness).finished;
+        await nextTurn();
+        assert.equal(usageTimers().length, 1);
+        await harness.action('disconnect');
+        await nextTurn();
+        assert.equal(usageTimers().length, 0);
+        assert.equal(harness.messages.at(-1).connection, 'disconnected');
+        assert.equal(harness.messages.at(-1).history.requests, 9);
+    } finally { harness.dispose(); }
+});
+
+test('shared dashboard skips identical data and invalidates on activity, visibility, age and owner change', { timeout: 10000 }, async context => {
+    const group = await sharedWindows(context);
+    const owner = group.create();
+    await owner.ready;
+    await owner.action('connect');
+    await group.waitReady();
+    const { requestSharedState } = require(sharedControlModule);
+    let now = Date.now(), last, visibility;
+    const messages = [];
+    const peer = group.create({ now: () => now, requestSharedState: async (port, command, options) => {
+        const result = await requestSharedState(port, command, options);
+        if (command === 'status') last = { headers: options.headers, result };
+        return result;
+    } });
+    await peer.ready;
+    const view = { visible: true, webview: { postMessage: message => messages.push(message.data), onDidReceiveMessage() {} },
+        onDidChangeVisibility(callback) { visibility = callback; }, onDidDispose() {} };
+    peer.showDashboard(view);
+    await Promise.all([peer.poll(), peer.reloadHistory(), owner.reloadHistory()]);
+    const instance = peer.snapshot().instance;
+    await peer.poll();
+    await peer.poll();
+    assert.equal(peer.snapshot().historyState, 'ready');
+    assert.ok(last.result.unchanged);
+    assert.equal(last.result.unchanged, last.headers['x-genai-known-state']);
+    assert.equal(last.result.state, undefined);
+    const before = messages.length;
+    await peer.poll();
+    assert.equal(messages.length, before);
+    assert.equal(await group.chatStatus(), 200);
+    await peer.poll();
+    assert.equal(last.result.state.requests, 1);
+    assert.equal(messages.at(-1).modelUsage[0].requests, 1);
+    await peer.poll();
+    assert.ok(last.result.unchanged);
+    now += 30000;
+    await peer.poll();
+    assert.equal(last.headers['x-genai-known-state'], undefined);
+    assert.equal(last.result.state.requests, 1);
+    view.visible = false;
+    visibility();
+    await peer.poll();
+    assert.equal(last.headers['x-genai-status'], 'brief');
+    assert.equal(last.result.state.requests, undefined);
+    view.visible = true;
+    visibility();
+    await peer.poll();
+    assert.equal(last.headers['x-genai-known-state'], undefined);
+    assert.equal(messages.at(-1).requests, 1);
+    await owner.action('disconnect');
+    await peer.poll();
+    assert.notEqual(peer.snapshot().instance, instance);
+    assert.equal(messages.at(-1).connection, 'disconnected');
+    assert.equal(messages.at(-1).requests, 0);
+    assert.equal(await group.chatStatus(), 200);
+    await group.waitReady();
+    await peer.poll();
+    assert.equal(messages.at(-1).connection, 'connected');
+    assert.equal(messages.at(-1).requests, 1);
 });
 
 test('a shared dashboard keeps its verified connection through a brief status timeout', { timeout: 10000 }, async context => {
@@ -2152,7 +2361,7 @@ test('client cancellation during MFA releases request waiting without stopping s
     } finally { harness.dispose(); }
 });
 
-test('two hours of healthy traffic produce bounded upstream HTTP probes on loopback', async context => {
+test('idle standby stops loopback probes after 30 minutes while two hours of traffic keep checks bounded', async context => {
     const { once } = require('node:events');
     const transport = require(process.env.GENAI_UPSTREAM_MODULE || '../upstream');
     const { Session } = require(process.env.GENAI_AUTH_MODULE || '../auth');
@@ -2183,11 +2392,195 @@ test('two hours of healthy traffic produce bounded upstream HTTP probes on loopb
                     harness.servers[0].handle(request, response); await finished;
                 }
                 if (harness.snapshot().keepalive.nextCheckAt <= now) await harness.timers.at(-1).callback();
+                await harness.poll();
             }
-            assert.equal(requests - before, busy ? 24 : 60);
+            assert.equal(requests - before, busy ? 24 : 14);
+            assert.equal(harness.snapshot().connection, busy ? 'connected' : 'disconnected');
+            assert.equal(harness.snapshot().listening, true);
             assert.equal(harness.loginCalls.length, 1);
         } finally { harness.dispose(); }
     }
+});
+
+test('idle standby follows the last client request across windows and the next chat reconnects once', { timeout: 10000 }, async context => {
+    let now = Date.now(), forwarded = 0;
+    const group = await sharedWindows(context);
+    const owner = group.create({ now: () => now, request: async () => { forwarded++; return Response.json({}); } });
+    await owner.ready;
+    await owner.action('connect');
+    await group.waitReady();
+    const peer = group.create({ now: () => now });
+    await peer.ready;
+    now += 29 * 60000;
+    assert.equal(await group.modelsStatus(), 200);
+    assert.equal(forwarded, 1);
+    now += 30 * 60000 - 1;
+    await peer.poll();
+    await owner.poll();
+    assert.equal(owner.snapshot().connection, 'connected');
+    const oldCheck = owner.timers.at(-1);
+    now++;
+    await owner.poll();
+    assert.equal(owner.snapshot().active, false);
+    assert.equal(owner.snapshot().listening, true);
+    assert.equal(owner.snapshot().keepalive.state, 'idle');
+    assert.equal(oldCheck.cancelled, true);
+    assert.equal((await group.control.read()).mode, 'standby');
+    assert.equal(await group.modelsStatus(), 200);
+    assert.equal(forwarded, 1);
+    // A peer that still remembers the active session must not resume it on takeover.
+    owner.dispose();
+    await nextTurn();
+    await peer.poll();
+    assert.equal(peer.snapshot().listening, true);
+    assert.equal(peer.snapshot().active, false);
+    assert.equal(peer.loginCalls.length, 0);
+    assert.deepEqual(await Promise.all([group.chatStatus(), group.chatStatus()]), [200, 200]);
+    assert.equal(peer.loginCalls.length, 1);
+    await group.waitReady();
+});
+
+test('idle standby keeps the original deadline when another window takes over', { timeout: 10000 }, async context => {
+    let now = Date.now();
+    const group = await sharedWindows(context);
+    const first = group.create({ now: () => now });
+    await first.ready;
+    await first.action('connect');
+    await group.waitReady();
+    const peer = group.create({ now: () => now });
+    await peer.ready;
+    now += 29 * 60000;
+    await peer.poll();
+    first.dispose();
+    await nextTurn();
+    await peer.poll();
+    assert.equal(peer.snapshot().connection, 'connected');
+    assert.equal(peer.loginCalls.length, 0);
+    now += 60000;
+    await peer.poll();
+    assert.equal(peer.snapshot().connection, 'disconnected');
+    assert.equal((await group.control.read()).mode, 'standby');
+});
+
+test('idle standby aborts a delayed probe and ignores its late rejection after reconnect', async () => {
+    let now = 0, probeSignal;
+    const probe = Promise.withResolvers();
+    const harness = connectionHarness({ now: () => now, valid: signal => { probeSignal = signal; return probe.promise; } });
+    try {
+        await harness.action('connect');
+        now = 1800000 - 1;
+        const checking = harness.timers.at(-1).callback();
+        now++;
+        await harness.poll();
+        assert.equal(probeSignal.aborted, true);
+        assert.equal(harness.snapshot().active, false);
+        const next = beginRecoveryChat(harness);
+        await next.finished;
+        probe.resolve(false);
+        await checking;
+        assert.equal(next.response.status, 200);
+        assert.equal(harness.loginCalls.length, 2);
+        assert.equal(harness.snapshot().keepalive.state, 'healthy');
+        assert.equal(harness.timers.filter(timer => !timer.cancelled).length, 1);
+    } finally { harness.dispose(); }
+});
+
+test('idle standby ends background login retries without extending the deadline', async () => {
+    let now = 0;
+    const harness = connectionHarness({ now: () => now, login: async () => {
+        throw Object.assign(new Error('offline'), { code: 'ENOTFOUND' });
+    } });
+    try {
+        await harness.ready;
+        await beginRecoveryChat(harness).finished;
+        now = 29 * 60000;
+        await harness.timers.at(-1).callback();
+        assert.equal(harness.loginCalls.length, 2);
+        now += 60000;
+        await harness.timers.at(-1).callback();
+        assert.equal(harness.loginCalls.length, 2);
+        assert.equal(harness.snapshot().connection, 'disconnected');
+        assert.equal(harness.snapshot().listening, true);
+    } finally { harness.dispose(); }
+});
+
+test('idle standby stops saved-session retries without rearming an incomplete MFA flow', async () => {
+    let now = 0;
+    const saved = new Map([['credentials', '{}'], ['session', '{"cookies":[]}']]);
+    const harness = connectionHarness({ saved, now: () => now, login: async () => { throw mfaTimeout(); } });
+    try {
+        await harness.action('connect');
+        const retry = harness.timers.at(-1);
+        assert.ok(harness.snapshot().keepalive.nextCheckAt);
+        now = 1800000;
+        await harness.poll();
+        assert.equal(retry.cancelled, true);
+        assert.equal(harness.snapshot().active, false);
+        assert.equal(harness.snapshot().keepalive.reason, 'mfa-timeout');
+        const next = beginRecoveryChat(harness);
+        await next.finished;
+        assert.equal(next.response.status, 401);
+        assert.equal(harness.loginCalls.length, 1);
+    } finally { harness.dispose(); }
+});
+
+test('idle standby cannot turn pending browser verification into a second credential submission', async () => {
+    let now = 0;
+    const harness = connectionHarness({ now: () => now, login: async (...args) => {
+        const error = Object.assign(new Error('verification unavailable'), { code: 'SESSION_UNAVAILABLE', status: 503, retryAuthentication: false });
+        args.at(-1).onVerificationDeferred(error);
+        throw error;
+    } });
+    try {
+        await harness.action('connect');
+        assert.equal(harness.snapshot().keepalive.reason, 'auth-retry-probe');
+        now = 1800000;
+        await harness.poll();
+        const chat = beginRecoveryChat(harness);
+        await chat.finished;
+        assert.equal(chat.response.status, 401);
+        assert.equal(harness.loginCalls.length, 1);
+        assert.equal(harness.snapshot().keepalive.state, 'needs-login');
+    } finally { harness.dispose(); }
+});
+
+test('idle standby waits for streaming and queued requests, then counts from final settlement', async () => {
+    let now = 0, stream, calls = 0;
+    const harness = connectionHarness({ now: () => now, limits: { maxConcurrentRequests: 1 }, request: async () => {
+        calls++;
+        return new Response(new ReadableStream({ start(controller) { stream = controller; } }),
+            { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    try {
+        await harness.ready;
+        await harness.action('connect');
+        now += 29 * 60000;
+        const first = beginRecoveryChat(harness);
+        const second = beginRecoveryChat(harness);
+        await nextTurn();
+        assert.equal(harness.snapshot().bridge.queued, 1);
+        now += 35 * 60000;
+        await harness.poll();
+        assert.equal(harness.snapshot().active, true);
+        stream.close();
+        await first.finished;
+        await nextTurn();
+        assert.equal(calls, 2);
+        now += 31 * 60000;
+        await harness.poll();
+        assert.equal(harness.snapshot().active, true);
+        stream.close();
+        await second.finished;
+        await nextTurn();
+        now += 30 * 60000 - 1;
+        await harness.poll();
+        assert.equal(harness.snapshot().active, true);
+        now++;
+        await harness.poll();
+        assert.equal(harness.snapshot().connection, 'disconnected');
+        assert.equal(harness.snapshot().history.requests, 2);
+        assert.equal(harness.snapshot().requests, 0);
+    } finally { harness.dispose(); }
 });
 
 test('a background keepalive leaves the dashboard unchanged until it has a health result', async () => {
@@ -2290,10 +2683,40 @@ test('keepalive honors server rate limits without starting another login', async
     } finally { harness.dispose(); }
 });
 
-test('a server cooldown longer than a Node timer survives early timer wakes and manual recovery', async () => {
+test('idle standby preserves a server cooldown without waking for another probe', async () => {
+    let now = 0, probes = 0;
+    const harness = connectionHarness({ now: () => now, valid: async () => {
+        probes++;
+        throw Object.assign(new Error('limited'), { status: 429, retryAfterMs: 3600000 });
+    } });
+    try {
+        await harness.action('connect');
+        now = 120000;
+        await harness.timers.at(-1).callback();
+        const retry = harness.timers.at(-1);
+        now = 1800000;
+        await harness.poll();
+        assert.equal(retry.cancelled, true);
+        assert.equal(harness.snapshot().connection, 'disconnected');
+        const waiting = beginRecoveryChat(harness);
+        await waiting.finished;
+        assert.equal(waiting.response.status, 503);
+        assert.equal(waiting.response.headers['retry-after'], '1920');
+        now = 3720000;
+        await retry.callback();
+        assert.equal(probes, 1);
+        const next = beginRecoveryChat(harness);
+        await next.finished;
+        assert.equal(next.response.status, 200);
+        assert.equal(harness.loginCalls.length, 2);
+    } finally { harness.dispose(); }
+});
+
+test('during an active request a server cooldown longer than a Node timer survives early wakes and manual recovery', async () => {
     let now = 100000, probes = 0;
     const pause = 31 * 86400000;
-    const harness = connectionHarness({ now: () => now, valid: async () => {
+    const pending = Promise.withResolvers();
+    const harness = connectionHarness({ now: () => now, request: () => pending.promise, valid: async () => {
         if (++probes === 1) throw Object.assign(new Error('limited'), { status: 429, retryAfterMs: pause });
         return true;
     } });
@@ -2305,6 +2728,8 @@ test('a server cooldown longer than a Node timer survives early timer wakes and 
         assert.equal(harness.snapshot().keepalive.nextCheckAt, deadline);
         const timer = harness.timers.at(-1);
         assert.equal(timer.milliseconds, 0x7fffffff);
+        const chat = beginRecoveryChat(harness);
+        await nextTurn();
         now += timer.milliseconds;
         await timer.callback();
         await harness.action('diagnose');
@@ -2316,6 +2741,8 @@ test('a server cooldown longer than a Node timer survives early timer wakes and 
         await harness.timers.at(-1).callback();
         assert.equal(probes, 2);
         assert.equal(harness.snapshot().keepalive.state, 'healthy');
+        pending.resolve(Response.json({}));
+        await chat.finished;
     } finally { harness.dispose(); }
 });
 
@@ -2631,6 +3058,93 @@ test('one unsent Retry survives the recorded 30s reset and waits for an existing
     } finally { cooldown.resolve(); harness.dispose(); }
 });
 
+for (const accepted of [true, false]) test(`a late outage holds an unsent chat until the new browser session is ${accepted ? 'verified' : 'rejected'}`, { timeout: 5000 }, async () => {
+    const startedAt = 100000;
+    let now = startedAt, phase = 'healthy', outageProbes = 0, logins = 0;
+    const sentWith = [], verifiedWith = [];
+    const tokenOf = session => session.jar.toJSON().cookies[0].value;
+    const harness = connectionHarness({ now: () => now, idleSeconds: 1,
+        valid: async (signal, fetch, session) => {
+            if (phase === 'healthy') return true;
+            verifiedWith.push(tokenOf(session));
+            if (phase === 'outage') {
+                if (++outageProbes < 3) throw Object.assign(new Error('check timed out'), { name: 'TimeoutError' });
+                throw Object.assign(new Error('no healthy upstream'), { code: 'SESSION_UNAVAILABLE', status: 503 });
+            }
+            if (phase === 'expired') return false;
+            if (phase === 'reset') throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+            return accepted;
+        },
+        login: async (session, credentials, signal, trace, launcher, keepOpen, headless, options) => {
+            if (++logins === 1) return;
+            const error = Object.assign(new Error('verification transport failure'), {
+                code: 'BROWSER_SESSION_TRANSPORT', retryAuthentication: false, retryAfterMs: 45000
+            });
+            session.jar = { toJSON: () => ({ cookies: [{ key: 'token', value: 'callback-token' }] }) };
+            options.onVerificationDeferred?.(error);
+            throw error;
+        },
+        request: async (url, settings, session) => {
+            sentWith.push(tokenOf(session));
+            return phase === 'outage' ? new Response('no healthy upstream', { status: 503 }) : Response.json({ ok: true });
+        }
+    });
+    const runProbe = async () => {
+        const timer = harness.timers.at(-1);
+        assert.ok(!timer.cancelled);
+        now = harness.snapshot().keepalive.nextCheckAt;
+        await timer.callback();
+    };
+    try {
+        await harness.action('connect');
+        for (let index = 0; index < 36; index++) {
+            await runProbe();
+            if (index === 11 || index === 23) {
+                const chat = beginRecoveryChat(harness);
+                await chat.finished;
+                assert.equal(chat.response.status, 200);
+            }
+        }
+        assert.equal(now - startedAt, 72 * 60000);
+        assert.deepEqual(sentWith.splice(0), ['dummy', 'dummy']);
+        now += 60000;
+        const healthy = beginRecoveryChat(harness);
+        await healthy.finished;
+        assert.equal(healthy.response.status, 200);
+        phase = 'outage';
+        for (let index = 0; index < 3; index++) await runProbe();
+        const firstFailure = beginRecoveryChat(harness);
+        await firstFailure.finished;
+        assert.equal(firstFailure.response.status, 503);
+
+        now += 2000;
+        const held = beginRecoveryChat(harness);
+        await nextTurn();
+        assert.deepEqual(sentWith, ['dummy', 'dummy'], 'retry must wait for the previously confirmed gateway outage');
+        assert.equal(held.response.status, undefined);
+        phase = 'expired';
+        await runProbe();
+        assert.equal(logins, 2);
+        assert.equal(harness.snapshot().keepalive.nextCheckAt, now + 45000);
+        assert.equal(JSON.parse(await harness.secrets.get('session')).cookies[0].value, 'dummy');
+        assert.equal(held.response.status, undefined);
+
+        phase = 'reset';
+        await runProbe();
+        assert.equal(verifiedWith.at(-1), 'callback-token');
+        assert.equal(JSON.parse(await harness.secrets.get('session')).cookies[0].value, 'dummy');
+        phase = 'restored';
+        await runProbe();
+        await held.finished;
+        assert.equal(logins, 2);
+        assert.equal(verifiedWith.at(-1), 'callback-token');
+        assert.equal(held.response.status, accepted ? 200 : 401);
+        assert.deepEqual(sentWith, accepted ? ['dummy', 'dummy', 'callback-token'] : ['dummy', 'dummy']);
+        await nextTurn();
+        assert.equal(JSON.parse(await harness.secrets.get('session')).cookies[0].value, accepted ? 'callback-token' : 'dummy');
+    } finally { harness.dispose(); }
+});
+
 for (const status of [429, 503]) test(`long provider ${status} cooldown retains its cause and never sends an early POST`, async () => {
     let sends = 0;
     const harness = connectionHarness({
@@ -2910,6 +3424,33 @@ test('transport errors and partial stream failures trigger recovery without repl
     }
 });
 
+test('DNS lookup failure backs off and checks the existing session without replaying the request', async () => {
+    let now = 100000, probes = 0, requests = 0;
+    const harness = connectionHarness({ now: () => now, valid: async () => { probes++; return true; }, request: async () => {
+        if (++requests === 1) throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+        return new Response('data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    try {
+        await harness.action('connect');
+        const failed = beginRecoveryChat(harness);
+        await failed.finished;
+        assert.equal(failed.response.status, 502);
+        assert.equal(failed.response.headers['retry-after'], '2');
+        assert.equal(requests, 1);
+        assert.equal(harness.snapshot().connection, 'connected');
+        assert.equal(harness.timers.at(-1).milliseconds, 0);
+        await harness.timers.at(-1).callback();
+        assert.equal(probes, 1);
+        assert.equal(harness.snapshot().keepalive.reason, 'upstream-session-valid');
+        now += 2000;
+        const retry = beginRecoveryChat(harness);
+        await retry.finished;
+        assert.equal(retry.response.status, 200);
+        assert.equal(requests, 2);
+        assert.equal(harness.loginCalls.length, 1);
+    } finally { harness.dispose(); }
+});
+
 test('health recovery never bypasses rate limits or forbidden responses', async () => {
     for (const failure of [{ status: 429 }, { status: 403 }, { status: 503, retryAfterMs: 180000 }]) {
         const harness = connectionHarness({ valid: async () => {
@@ -3107,12 +3648,14 @@ for (const validSavedSession of [false, true]) test(`Duo timeout requires explic
         await harness.timers.at(-1).callback();
         if (validSavedSession) assert.equal((await chat('GET')).response.status, 200);
         const rejected = await chat();
-        assert.equal(rejected.response.status, 401);
-        assert.match(Buffer.concat(rejected.chunks).toString(), /reconnect in GENAI Login/i);
-        assert.equal((await chat()).response.status, 401);
+        const expected = validSavedSession ? 401 : 503;
+        assert.equal(rejected.response.status, expected);
+        assert.match(Buffer.concat(rejected.chunks).toString(), validSavedSession ? /reconnect in GENAI Login/i : /rechecking the saved session/i);
+        assert.equal((await chat()).response.status, expected);
         assert.equal(logins, 2);
         assert.equal(probes, 1);
-        assert.equal(harness.snapshot().keepalive.nextCheckAt, null);
+        if (validSavedSession) assert.equal(harness.snapshot().keepalive.nextCheckAt, null);
+        else assert.ok(harness.snapshot().keepalive.nextCheckAt > now);
         await harness.action('connect');
         assert.equal(probes, validSavedSession ? 1 : 2);
         assert.equal(logins, 3);
@@ -3151,10 +3694,194 @@ test('initial Duo failure recovers a saved session without launching Edge again'
     } finally { harness.dispose(); }
 });
 
+const mfaTimeout = () => Object.assign(new Error('MFA incomplete'), { name: 'TimeoutError', code: 'MFA_TIMEOUT', retryAuthentication: false });
+
+for (const entry of ['initial', 'keepalive', 'proxy']) test(`MFA timeout during ${entry} recovers automatically after GENAI accepts the session`, async () => {
+    let now = 100000, logins = 0, forwarded = 0, errorsShown = 0;
+    const checks = entry === 'keepalive' ? ['rejected', 'unavailable', 'rejected', 'valid'] : ['unavailable', 'rejected', 'valid'];
+    const saved = new Map([['credentials', '{"username":"test","password":"dummy"}'], ['session', '{}']]);
+    const harness = connectionHarness({ saved, now: () => now,
+        valid: async () => {
+            const result = checks.shift();
+            if (result === 'unavailable') throw Object.assign(new Error('GENAI temporarily unavailable'), {
+                code: 'SESSION_UNAVAILABLE', status: 503, retryAfterMs: 90000
+            });
+            return result === 'valid';
+        },
+        login: async () => { if (++logins === (entry === 'initial' ? 1 : 2)) throw mfaTimeout(); },
+        request: async () => Response.json({}, { status: ++forwarded === 1 && entry === 'proxy' ? 401 : 200 }),
+        showError: async () => { errorsShown++; }
+    });
+    const runProbe = async () => {
+        now = harness.snapshot().keepalive.nextCheckAt;
+        await harness.timers.at(-1).callback();
+    };
+    const chatStatus = async () => {
+        const chat = beginRecoveryChat(harness);
+        await chat.finished;
+        return chat.response.status;
+    };
+    try {
+        await harness.ready;
+        if (entry !== 'initial') await harness.action('connect');
+        if (entry === 'keepalive') await runProbe();
+        assert.equal(await chatStatus(), 503);
+        assert.equal(harness.snapshot().keepalive.reason, 'mfa-timeout');
+        assert.equal(harness.snapshot().keepalive.nextCheckAt, now + 30000);
+        await runProbe(); // Temporary availability failure, with a provider-specified pause.
+        assert.equal(harness.snapshot().keepalive.nextCheckAt, now + 90000);
+        assert.equal(await chatStatus(), 503);
+        await runProbe(); // A definitive rejection still schedules a later check, without submitting credentials.
+        assert.equal(harness.snapshot().keepalive.state, 'needs-login');
+        assert.ok(harness.snapshot().keepalive.nextCheckAt > now);
+        assert.equal(await chatStatus(), 503);
+        assert.equal(forwarded, entry === 'proxy' ? 1 : 0);
+        await runProbe(); // The timer, not a user action or incoming chat, restores the connection.
+        assert.equal(harness.snapshot().connection, 'connected');
+        assert.equal(harness.snapshot().keepalive.state, 'healthy');
+        assert.equal(await chatStatus(), 200);
+        assert.equal(forwarded, entry === 'proxy' ? 2 : 1);
+        assert.equal(logins, entry === 'initial' ? 1 : 2);
+        assert.ok(harness.loginCalls.every(args => !args[5] && args[6]));
+        assert.equal(errorsShown, 0);
+        assert.equal(harness.servers.length, 1);
+    } finally { harness.dispose(); }
+});
+
+test('initial browser callback cookies become usable only after a background verification', async () => {
+    let now = 100000, forwarded = 0;
+    const saved = new Map([['credentials', '{"username":"test","password":"dummy"}']]);
+    const tokenOf = session => session.jar.toJSON().cookies[0].value;
+    const harness = connectionHarness({ saved, now: () => now,
+        login: async (session, account, signal, trace, launcher, keepOpen, headless, options) => {
+            const error = Object.assign(new Error('callback verification unavailable'), {
+                code: 'SESSION_UNAVAILABLE', status: 503, retryAuthentication: false, retryAfterMs: 90000
+            });
+            session.jar = { toJSON: () => ({ cookies: [{ key: 'token', value: 'verified-callback' }] }) };
+            options.onVerificationDeferred(error);
+            throw error;
+        },
+        valid: async (signal, fetch, candidate) => tokenOf(candidate) === 'verified-callback',
+        request: async (url, options, session) => {
+            forwarded++;
+            assert.equal(tokenOf(session), 'verified-callback');
+            return Response.json({ ok: true });
+        }
+    });
+    try {
+        await harness.ready;
+        const first = beginRecoveryChat(harness);
+        await first.finished;
+        assert.equal(first.response.status, 503);
+        assert.equal(first.response.headers['retry-after'], '90');
+        assert.equal(saved.has('session'), false);
+        assert.equal(forwarded, 0);
+        now += 90000;
+        await harness.timers.at(-1).callback();
+        assert.equal(harness.snapshot().connection, 'connected');
+        assert.equal(JSON.parse(saved.get('session')).cookies[0].value, 'verified-callback');
+        const next = beginRecoveryChat(harness);
+        await next.finished;
+        assert.equal(next.response.status, 200);
+        assert.equal(harness.loginCalls.length, 1);
+        assert.equal(forwarded, 1);
+    } finally { harness.dispose(); }
+});
+
+test('disconnect cancels an in-flight saved-session check after MFA timeout', async () => {
+    const checked = Promise.withResolvers();
+    let now = 100000, logins = 0, probes = 0, probeSignal;
+    const harness = connectionHarness({ now: () => now,
+        valid: signal => { probeSignal = signal; return ++probes === 1 ? Promise.resolve(false) : checked.promise; },
+        login: async () => { if (++logins === 2) throw mfaTimeout(); }
+    });
+    try {
+        await harness.action('connect');
+        now = harness.snapshot().keepalive.nextCheckAt;
+        await harness.timers.at(-1).callback();
+        now = harness.snapshot().keepalive.nextCheckAt;
+        const timer = harness.timers.at(-1);
+        const checking = timer.callback();
+        await nextTurn();
+        assert.equal(probes, 2);
+        await harness.action('disconnect');
+        assert.equal(probeSignal.aborted, true);
+        checked.resolve(true);
+        await checking;
+        await timer.callback();
+        assert.equal(harness.snapshot().connection, 'disconnected');
+        assert.equal(harness.snapshot().keepalive.state, 'idle');
+        assert.equal(logins, 2);
+    } finally { checked.resolve(false); harness.dispose(); }
+});
+
+test('initial MFA timeout without a saved session allows explicit headless reconnect', async () => {
+    let logins = 0;
+    const harness = connectionHarness({ login: async () => { if (++logins === 1) throw mfaTimeout(); } });
+    try {
+        await harness.ready;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const chat = beginRecoveryChat(harness);
+            await chat.finished;
+            assert.equal(chat.response.status, 401);
+            assert.match(Buffer.concat(chat.chunks).toString(), /timed out.*Duo/i);
+        }
+        assert.equal(harness.loginCalls.length, 1);
+        assert.equal(harness.loginCalls[0][6], true);
+        assert.equal(harness.snapshot().keepalive.reason, 'mfa-timeout');
+        await harness.action('connect');
+        assert.equal(harness.loginCalls.length, 2);
+        assert.equal(harness.loginCalls[1][5], false);
+        assert.equal(harness.loginCalls[1][6], true);
+        const retry = beginRecoveryChat(harness);
+        await retry.finished;
+        assert.equal(retry.response.status, 200);
+        assert.equal(harness.servers.length, 1);
+    } finally { harness.dispose(); }
+});
+
+test('a transport failure on explicit headless reconnect resumes saved-session checks after MFA timeout', async () => {
+    let logins = 0, valid = false;
+    const harness = connectionHarness({ valid: async () => valid, login: async () => {
+        if (++logins === 2) throw mfaTimeout();
+        if (logins === 3) throw Object.assign(new Error('temporary DNS failure'), { code: 'ERR_NAME_NOT_RESOLVED', retryAuthentication: true });
+    } });
+    try {
+        await harness.action('connect');
+        await harness.timers.at(-1).callback();
+        await harness.action('connect');
+        assert.equal(harness.loginCalls[2][6], true);
+        assert.equal(harness.snapshot().keepalive.reason, 'mfa-timeout');
+        await harness.timers.at(-1).callback();
+        assert.equal(harness.snapshot().keepalive.state, 'needs-login');
+        valid = true;
+        await harness.timers.at(-1).callback();
+        assert.equal(harness.snapshot().connection, 'connected');
+        assert.equal(harness.loginCalls.length, 3);
+    } finally { harness.dispose(); }
+});
+
+test('a failed manual reconnect releases the Connect action before opening visible diagnostics', async () => {
+    let logins = 0, notices = 0;
+    const harness = connectionHarness({ valid: async () => false,
+        login: async () => { if ([2, 3].includes(++logins)) throw mfaTimeout(); },
+        showError: async () => { notices++; return '可见诊断'; }
+    });
+    try {
+        await harness.action('connect');
+        await harness.timers.at(-1).callback();
+        await harness.action('connect');
+        assert.equal(notices, 1);
+        assert.equal(harness.loginCalls.length, 4);
+        assert.equal(harness.loginCalls[3][5], true);
+        assert.equal(harness.snapshot().connection, 'connected');
+    } finally { harness.dispose(); }
+});
+
 test('Connect recovers a blocked session without disconnecting existing streams or resetting usage', async () => {
     let logins = 0, finishStream;
     const harness = connectionHarness({ valid: async () => false, login: async () => {
-        if (++logins === 2) throw Object.assign(new Error('MFA incomplete'), { name: 'TimeoutError' });
+        if (++logins === 2) throw mfaTimeout();
     }, request: async () => new Response(new ReadableStream({ start(controller) {
         finishStream = () => { controller.enqueue(Buffer.from('data: [DONE]\n\n')); controller.close(); };
     } }), { headers: { 'content-type': 'text/event-stream' } }) });
@@ -3168,6 +3895,9 @@ test('Connect recovers a blocked session without disconnecting existing streams 
         await harness.action('connect');
         assert.equal(harness.loginCalls.length, 3);
         assert.equal(harness.loginCalls[2][7].force, true);
+        assert.equal(harness.loginCalls[1][6], true);
+        assert.equal(harness.loginCalls[2][5], false);
+        assert.equal(harness.loginCalls[2][6], true);
         assert.equal(harness.loginCalls[0][2].aborted, false);
         assert.equal(harness.servers.length, 1);
         assert.equal(harness.snapshot().requests, 1);
@@ -3238,6 +3968,8 @@ test('diagnostic reauthentication closes the previous retained browser first', a
         await harness.timers.at(-1).callback();
         assert.equal(harness.loginCalls.length, 2);
         assert.equal(closed, 1);
+        assert.equal(harness.loginCalls[1][5], false);
+        assert.equal(harness.loginCalls[1][6], true);
         assert.equal(harness.loginCalls[1][7].force, true);
     } finally { harness.dispose(); }
 });
@@ -3311,11 +4043,13 @@ test('connection initialization failure clears active state and permits retry', 
     assert.ok(start >= 0 && end > start);
     let loads = 0;
     const sandbox = {
-        AbortController,
+        AbortController, clearTimeout, keepaliveTimer: undefined,
+        temporaryAuthenticationFailure: () => false,
         configurationInProgress: () => false,
         syncSharedState: async () => {},
         sharedControl: require('../shared-control').createSharedControl(undefined, 58379),
-        controlState: undefined, resumeSavedSession: false,
+        controlState: undefined, resumeSavedSession: false, keepaliveInfo: { state: 'idle' },
+        loginRequiredReason: () => undefined,
         startListener: async () => true,
         syncDisposed: false, connectionVersion: 0,
         getHistory: () => ({ reload: async () => {} }),

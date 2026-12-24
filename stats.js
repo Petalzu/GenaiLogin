@@ -9,6 +9,7 @@ const DEEPSEEK_PRICING = Object.freeze({
 const MODEL_FIELDS = ['requests', 'tokensIn', 'tokensOut', 'inputUsageReports', 'outputUsageReports',
 	'cachedTokens', 'cacheInputTokens', 'cacheReports', 'pricedReports', 'costMin', 'costMax',
 	'timedReports', 'peakCost', 'offPeakCost'];
+const EMPTY_MODEL = Object.fromEntries(MODEL_FIELDS.map(field => [field, 0]));
 
 function isPeakTime(timestamp) {
 	const date = new Date(timestamp);
@@ -21,7 +22,7 @@ function mergeModelUsage(target, rows) {
 	for (const row of rows || []) {
 		if (!row || typeof row.name !== 'string') continue;
 		const name = target.has(row.name) || target.size < MAX_TRACKED_MODELS ? row.name : '其他模型';
-		const total = target.get(name) || Object.fromEntries(MODEL_FIELDS.map(field => [field, 0]));
+		const total = target.get(name) || { ...EMPTY_MODEL };
 		for (const field of MODEL_FIELDS) {
 			if (Number.isFinite(row[field]) && row[field] >= 0) total[field] += row[field];
 		}
@@ -61,6 +62,22 @@ function recordModelUsage(models, request) {
 
 const historyStores = new WeakMap();
 const HISTORY_FIELDS = ['requests', 'tokensIn', 'tokensOut', 'inputUsageReports', 'outputUsageReports'];
+const HISTORY_WRITE_MS = 40;
+const HISTORY_CACHE_MS = 30000;
+
+// Keep the sorted order for model aggregation without flooding the VS Code filesystem RPC queue.
+async function readWindows(names, read) {
+	const results = new Array(names.length);
+	let next = 0;
+	async function worker() {
+		while (next < names.length) {
+			const index = next++;
+			results[index] = await read(names[index]);
+		}
+	}
+	await Promise.all(Array.from({ length: Math.min(8, names.length) }, worker));
+	return results.filter(Boolean);
+}
 
 function summarizeHistory(records) {
 	const total = Object.fromEntries(HISTORY_FIELDS.map(field => [field, 0]));
@@ -113,19 +130,20 @@ function createHistoryFiles(fileSystem, directory, joinPath, onError = () => {})
 						typeof record.signature === 'string' && validRecord(record.value)) &&
 					new Set(candidate.records.map(record => record.name)).size === candidate.records.length) cached = candidate;
 			} catch {}
-			if (cached) onCached(summarizedRecords(cached.records, cached.windowTotal, excludedKey));
+			const preview = cached && summarizedRecords(cached.records, cached.windowTotal, excludedKey);
+			if (preview) onCached(preview);
 			await ensureDirectory();
 			const entries = await fileSystem.readDirectory(directory);
 			const names = entries.map(([name]) => name).filter(name => /^usageHistory\.window\.v3\.[0-9a-f-]+\.json$/.test(name)).sort();
 			if (!fileSystem.stat) {
-				return (await Promise.all(names.map(async name => {
+				return readWindows(names, async name => {
 					try { return [name.slice(0, -5), await readRecord(name)]; }
 					catch { onError(); return undefined; }
-				}))).filter(Boolean);
+				});
 			}
 			const previous = new Map(cached?.records.map(record => [record.name, record]));
 			let cacheable = true;
-			const records = (await Promise.all(names.map(async name => {
+			const records = await readWindows(names, async name => {
 				try {
 					const current = await signature(name);
 					const saved = previous.get(name);
@@ -134,10 +152,11 @@ function createHistoryFiles(fileSystem, directory, joinPath, onError = () => {})
 					if (await signature(name) !== current) cacheable = false;
 					return { name, signature: current, value };
 				} catch { cacheable = false; onError(); return undefined; }
-			}))).filter(Boolean);
+			});
 			const unchanged = cacheable && cached && records.length === previous.size && records.every(record => previous.get(record.name) === record);
 			const windowTotal = unchanged ? cached.windowTotal : summarizeHistory(records.map(record => record.value));
-			if (!cached) onCached(summarizedRecords(records, windowTotal, excludedKey));
+			const result = unchanged ? preview : summarizedRecords(records, windowTotal, excludedKey);
+			if (!cached) onCached(result);
 			const legacyJson = JSON.stringify(legacy ?? null);
 			if (cacheable && (!unchanged || cached.legacy !== legacyJson)) {
 				const temporary = joinPath(directory, cacheName + '.' + require('node:crypto').randomUUID() + '.tmp');
@@ -153,7 +172,7 @@ function createHistoryFiles(fileSystem, directory, joinPath, onError = () => {})
 					}
 				} catch (error) { await fileSystem.delete?.(temporary, { useTrash: false }).catch(() => {}); onError(error); }
 			}
-			return summarizedRecords(records, windowTotal, excludedKey);
+			return result;
 		},
 		async update(key, value, legacy) {
 			await ensureDirectory();
@@ -163,7 +182,8 @@ function createHistoryFiles(fileSystem, directory, joinPath, onError = () => {})
 			await fileSystem.rename(temporary, destination, { overwrite: true });
 			if (fileSystem.stat) {
 				cacheLegacy = legacy;
-				if (!cacheTimer) { cacheTimer = setTimeout(flushCache, 1000); cacheTimer.unref?.(); }
+				// The individual atomic record is authoritative. Rebuild the derived cache less often.
+				if (!cacheTimer) { cacheTimer = setTimeout(flushCache, HISTORY_CACHE_MS); cacheTimer.unref?.(); }
 			}
 		},
 		flush: flushCache
@@ -199,8 +219,9 @@ function createHistory(storage, onError = () => {}, recordStore) {
 		if (shared.recordStore && !stored.length) { shared.snapshotCache = value; shared.legacy = legacy; }
 		return copySnapshot(value);
 	};
-	const save = () => {
-		shared.requested = true;
+	const write = () => {
+		clearTimeout(shared.writeTimer);
+		shared.writeTimer = undefined;
 		if (shared.saving) return;
 		shared.saving = true;
 		shared.pending = shared.pending.then(async () => {
@@ -211,6 +232,14 @@ function createHistory(storage, onError = () => {}, recordStore) {
 				}
 			} finally { shared.saving = false; } // Release in the same turn as the final dirty check.
 		});
+	};
+	const save = () => {
+		shared.requested = true;
+		if (shared.saving || shared.writeTimer) return;
+		if (!shared.recordStore) return write();
+		// One bounded window from the first change, even under continuous traffic.
+		shared.writeTimer = setTimeout(write, HISTORY_WRITE_MS);
+		shared.writeTimer.unref?.();
 	};
 	return {
 		start() { total.requests++; shared.snapshotCache = undefined; save(); },
@@ -228,20 +257,31 @@ function createHistory(storage, onError = () => {}, recordStore) {
 		reload(onCached = () => {}) {
 			if (!shared.recordStore) return Promise.resolve();
 			if (!shared.loading) {
+				let preview;
 				const applyRecords = records => {
+					// The file store returns the same array when validation confirms the preview.
+					if (records === preview) return false;
 					shared.records = new Map(records);
 					shared.baseCache = undefined;
 					shared.snapshotCache = undefined;
 					shared.loaded = true;
 					shared.failed = false;
+					return true;
 				};
 				shared.loading = shared.recordStore.read(shared.key, storage.get(legacyKey), records => {
-					if (!shared.loaded) { applyRecords(records); onCached(); }
-				}).then(applyRecords).catch(error => { shared.failed = true; onError(error); }).finally(() => { shared.loading = undefined; });
+					if (!shared.loaded) { applyRecords(records); preview = records; onCached(); }
+				}).then(applyRecords).catch(error => { shared.failed = true; onError(error); return !shared.loaded; })
+					.finally(() => { shared.loading = undefined; });
 			}
 			return shared.loading;
 		},
-		async flush() { await shared.pending; await shared.recordStore?.flush?.(); }
+		async flush() {
+			do {
+				if (shared.writeTimer) write();
+				await shared.pending;
+				await shared.recordStore?.flush?.();
+			} while (shared.writeTimer || shared.saving);
+		}
 	};
 }
 const MAX_TRACKED_MODELS = 64;
@@ -312,14 +352,13 @@ function commitRequest(stats, requestStats) {
 	return true;
 }
 
-function createJsonUsageParser(formatting, requestStats) {
+function createJsonUsageParser(requestStats) {
 	let chunks = [];
 	let bytes = 0;
 	let packed;
 	return {
-		formatting,
 		consume(chunk) {
-			if (!requestStats || !chunks || !chunk.byteLength) return;
+			if (!chunks || !chunk.byteLength) return;
 			const end = bytes + chunk.byteLength;
 			if (end > MAX_JSON_STATS_BODY) {
 				chunks = packed = undefined;
@@ -355,27 +394,36 @@ function createJsonUsageParser(formatting, requestStats) {
 	};
 }
 
-function createUsageParser(contentType, requestStats) {
-	const isEventStream = contentType.toLowerCase().includes('text/event-stream');
-	const formatting = { contentChunks: 0, contentNewlines: 0, reasoningAfterContent: 0,
+const noUsageParser = Object.freeze({ consume() {}, finish() {} });
+
+function createUsageParser(contentType, requestStats, { formatting: diagnostics = false } = {}) {
+	if (!requestStats) return noUsageParser;
+	if (!contentType.toLowerCase().includes('text/event-stream')) return createJsonUsageParser(requestStats);
+	const formatting = diagnostics ? { contentChunks: 0, contentNewlines: 0, reasoningAfterContent: 0,
 		mixedReasoningContent: 0, reasoningChunks: 0, toolCallChunks: 0, reasoningIdChunks: 0,
 		emptyNullStopReasonChunks: 0, emptyNullTokenIdsChunks: 0, emptyMissingDeltaChunks: 0,
-		parsedEvents: 0, invalidEvents: 0, droppedEvents: 0, eventStream: isEventStream };
-	if (!isEventStream) return createJsonUsageParser(formatting, requestStats);
-	const contentChoices = new Set();
+		parsedEvents: 0, invalidEvents: 0, droppedEvents: 0, eventStream: true } : undefined;
+	const contentChoices = diagnostics ? new Set() : undefined;
 	let lineBuffer = '';
 	let finished = false;
 	let decoder;
 	let droppingLine = false;
 	let eventData = '';
 	let droppingEvent = false;
-	const consumeEvent = (event, { dropped = false, invalid = false, dataLength = 0, lineLength = 0 } = {}) => {
-		if (finished || !requestStats) return;
-		if (dropped || dataLength + 1 > MAX_SSE_LINE_LENGTH || lineLength > MAX_SSE_LINE_LENGTH) { formatting.droppedEvents++; return; }
-		if (invalid) { formatting.invalidEvents++; return; }
+	const consumeEvent = (event, metrics) => {
+		if (finished) return;
+		if (metrics && (metrics.dropped || metrics.dataLength + 1 > MAX_SSE_LINE_LENGTH || metrics.lineLength > MAX_SSE_LINE_LENGTH)) {
+			if (formatting) formatting.droppedEvents++;
+			return;
+		}
+		if (metrics?.invalid) {
+			if (formatting) formatting.invalidEvents++;
+			return;
+		}
 		try {
-			formatting.parsedEvents++;
+			if (formatting) formatting.parsedEvents++;
 			applyUsage(requestStats, event.usage);
+			if (!formatting) return;
 			for (const choice of Array.isArray(event.choices) ? event.choices : []) {
 				if (!choice || typeof choice !== 'object') continue;
 				const delta = choice.delta ?? {};
@@ -404,7 +452,7 @@ function createUsageParser(contentType, requestStats) {
 					if (contentChoices.size < 128) contentChoices.add(index);
 				}
 			}
-		} catch { formatting.invalidEvents++; }
+		} catch { if (formatting) formatting.invalidEvents++; }
 	};
 	const flushEvent = () => {
 		if (droppingEvent) consumeEvent(undefined, { dropped: true });
@@ -451,16 +499,18 @@ function createUsageParser(contentType, requestStats) {
 		formatting,
 		consumeEvent,
 		consume(chunk) {
-			if (finished || !requestStats) return;
+			if (finished) return;
 			decoder ??= new StringDecoder('utf8');
 			consumeEventStream(decoder.write(chunk));
 		},
 		finish() {
-			if (finished || !requestStats) return;
+			if (finished) return;
 			if (decoder) consumeEventStream(decoder.end());
+			decoder = undefined;
 			if (lineBuffer && !droppingLine) processLine(lineBuffer);
 			flushEvent();
 			lineBuffer = '';
+			contentChoices?.clear();
 			finished = true;
 		}
 	};

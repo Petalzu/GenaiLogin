@@ -312,6 +312,27 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
         assert.match(await page.locator('#model-list').textContent(), /changed-model/);
         for (const id of ['token-breakdown', 'cost-breakdown', 'history-breakdown']) assert.match(await page.locator('#' + id).textContent(), /changed-model/);
         assert.match(await page.locator('#history-breakdown').textContent(), /0\.000010 M tok/);
+        const incremental = await page.evaluate(() => {
+            const ids = ['model-list', 'token-breakdown', 'cost-breakdown', 'history-breakdown'];
+            const update = rows => globalThis.dispatchEvent(new MessageEvent('message', { data: { type: 'state',
+                data: { models: rows, modelUsage: rows, history: { modelUsage: rows } } } }));
+            const a = { name: 'a', requests: 1, tokensIn: 10, inputUsageReports: 1, pricedReports: 1, costMin: 1 };
+            const b = { ...a, name: 'b' };
+            update([a, b]);
+            const lists = ids.map(id => document.getElementById(id));
+            const rows = lists.map(list => [...list.children]);
+            const observer = new MutationObserver(() => {});
+            for (const list of lists) observer.observe(list.lastChild, { subtree: true, childList: true, attributes: true });
+            update([{ ...a, requests: 2, tokensIn: 11, costMin: 2 }, { ...b }]);
+            const untouched = !observer.takeRecords().length;
+            observer.disconnect();
+            const reused = lists.every((list, i) => [...list.children].every((node, j) => rows[i][j] === node));
+            const refreshed = ['2 次', '0.000011 M', '2.000000', '0.000011 M'].every((text, i) => lists[i].firstChild.textContent.includes(text));
+            update([b]);
+            const reordered = lists.every(list => list.children.length === 1 && list.firstChild.textContent.startsWith('b'));
+            return { untouched, reused, refreshed, reordered };
+        });
+        assert.deepEqual(incremental, { untouched: true, reused: true, refreshed: true, reordered: true });
         const history = { requests: 5, tokensIn: 3000000000, tokensOut: 10000000, inputUsageReports: 4, outputUsageReports: 4, modelUsage: [
             { name: 'DeepSeek-V4.1-Flash', requests: 2, tokensIn: 1000000000, tokensOut: 1000000, inputUsageReports: 2, outputUsageReports: 2,
                 pricedReports: 2, timedReports: 1, costMin: 10.25, costMax: 10.25 },
@@ -392,6 +413,15 @@ test('Dashboard states and controls remain usable on narrow and wide views', { t
                 keepalive: { state: 'needs-login' } });
             assert.equal(await page.locator('#keepalive-text').textContent(), '验证未完成，请重新连接');
             assert.equal(await page.locator('[data-command="connect"]').isEnabled(), true);
+            await render({ ...base, connection: 'error', active: true, listening: true,
+                keepalive: { state: 'needs-login', reason: 'mfa-timeout' } });
+            assert.equal(await page.locator('#keepalive-text').textContent(), '验证超时，请重新连接并完成验证');
+            await render({ ...base, connection: 'error', active: true, listening: true,
+                keepalive: { state: 'needs-login', reason: 'mfa-timeout', nextCheckAt: Date.now() + 30000 } });
+            assert.equal(await page.locator('#keepalive-text').textContent(), '验证超时，后台将复查会话');
+            assert.match(await page.locator('#last-check').textContent(), /下次检查/);
+            assert.equal(await page.locator('[data-command="connect"]').isEnabled(), true);
+            assert.equal(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth), true);
             await render({ ...base, connection: 'error', active: true, listening: true,
                 keepalive: { state: 'needs-login', reason: 'duo-unavailable', nextCheckAt: Date.now() + 10000 } });
             assert.equal(await page.locator('#keepalive-text').textContent(), 'Duo 连接失败，将自动复查会话');

@@ -300,7 +300,7 @@ test('Markdown split across content deltas and empty reasoning fields stays unch
 
 test('formatting diagnostics distinguish actual newlines from reasoning interruptions', () => {
 	const { createUsageParser } = require('../stats');
-	const parser = createUsageParser('text/event-stream', { committed: false });
+	const parser = createUsageParser('text/event-stream', { committed: false }, { formatting: true });
 	const deltas = [
 		{ index: 0, delta: { reasoning: 'Plan' } },
 		{ index: 0, delta: { content: '\u73b0\u5728**84485528 >', reasoning: '' } },
@@ -321,7 +321,7 @@ test('formatting diagnostics distinguish actual newlines from reasoning interrup
 
 test('formatting detects mixed first content, metadata-only thinking and skipped events', () => {
 	const { createUsageParser, MAX_SSE_LINE_LENGTH } = require('../stats');
-	const parser = createUsageParser('text/event-stream', { committed: false });
+	const parser = createUsageParser('text/event-stream', { committed: false }, { formatting: true });
 	const choices = [
 		{ delta: { reasoning: 'Plan', content: 'First' } },
 		{ delta: { content: ' next', signature: 'opaque' } },
@@ -708,9 +708,9 @@ test('shared SSE decoding parses each event once and preserves usage and mixed r
 	const text = ': heartbeat\r\n\r\ndata: ' + JSON.stringify(event) + '\r\n\r\ndata: {"usage":{"completion_tokens":3}}\n\ndata: [DONE]\n\n';
 	const bytes = Buffer.from(text);
 	const state = { committed: false };
-	const parser = createUsageParser('text/event-stream', state);
+	const parser = createUsageParser('text/event-stream', state, { formatting: true });
 	const expectedState = { committed: false };
-	const expected = createUsageParser('text/event-stream', expectedState);
+	const expected = createUsageParser('text/event-stream', expectedState, { formatting: true });
 	expected.consume(bytes); expected.finish();
 	let offset = 0, observed = 0;
 	const output = [];
@@ -755,7 +755,7 @@ test('shared SSE decoding handles CR-only and multiline data across UTF-8 byte b
 			'data: "usage":{"prompt_tokens":13,"completion_tokens":7}}' + newline + newline + 'data: [DONE]' + newline + newline);
 		let offset = 0;
 		const state = { committed: false };
-		const parser = createUsageParser('text/event-stream', state);
+		const parser = createUsageParser('text/event-stream', state, { formatting: true });
 		const output = [];
 		const body = new ReadableStream({ pull(controller) { if (offset === input.length) controller.close(); else controller.enqueue(input.subarray(offset, ++offset)); } });
 		const sink = new Writable({ write(chunk, encoding, done) { output.push(chunk); done(); } });
@@ -771,7 +771,7 @@ test('shared SSE decoding handles CR-only and multiline data across UTF-8 byte b
 test('shared SSE decoding retains a received usage event on upstream failure without completing the response', async () => {
 	const { createUsageParser } = require('../stats');
 	const state = { committed: false };
-	const parser = createUsageParser('text/event-stream', state);
+	const parser = createUsageParser('text/event-stream', state, { formatting: true });
 	let broken;
 	const body = new ReadableStream({ start(controller) {
 		controller.enqueue(Buffer.from('data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}'));
@@ -795,7 +795,7 @@ test('shared SSE decoding keeps usage size limits and preserves malformed or ove
 	const oversized = 'data: ' + JSON.stringify({ padding: 'x'.repeat(MAX_SSE_LINE_LENGTH), usage: { prompt_tokens: 9999 } }) + '\n\n';
 	const input = Buffer.from(': heartbeat\n\n' + oversized + 'data: invalid\n\ndata: {"usage":{"prompt_tokens":7}}\n\ndata: [DONE]\n\n');
 	const state = { committed: false };
-	const parser = createUsageParser('text/event-stream', state);
+	const parser = createUsageParser('text/event-stream', state, { formatting: true });
 	const chunks = [];
 	const sink = new Writable({ write(chunk, encoding, done) { chunks.push(chunk); done(); } });
 	const body = new ReadableStream({ start(controller) { controller.enqueue(input); controller.close(); } });
@@ -835,7 +835,7 @@ test('fragment batches preserve complete, oversized and unfinished events across
 		yield tail;
 	}
 	const state = {};
-	const parser = createUsageParser('text/event-stream', state);
+	const parser = createUsageParser('text/event-stream', state, { formatting: true });
 	const output = [];
 	const sink = new Writable({ write(chunk, _, done) { output.push(chunk); done(); } });
 	await forwardBody(Readable.from(fragments(), { objectMode: false }), sink,

@@ -23,6 +23,70 @@ function historyFileHarness() {
 		store: () => createHistoryFiles(adapter, '', (directory, name) => name, () => assert.fail('unexpected storage error')) };
 }
 
+test('file history batches a burst and flush drains changes made during the final write', async () => {
+	const writes = [];
+	const first = Promise.withResolvers(), release = Promise.withResolvers();
+	const history = createHistory({ get() {}, keys: () => [] }, assert.fail, {
+		read: async () => [],
+		async update(_, value) {
+			writes.push(value);
+			if (writes.length === 1) { first.resolve(); await release.promise; }
+		}
+	});
+	for (let i = 0; i < 64; i++) {
+		history.start();
+		await Promise.resolve();
+		history.finish({ model: 'sample', hasInput: true, tokensIn: 12, hasOutput: true, tokensOut: 1 });
+	}
+	assert.equal(history.snapshot().requests, 64);
+	assert.equal(writes.length, 0);
+	const flushing = history.flush();
+	await first.promise;
+	history.start();
+	history.finish({ model: 'sample', hasOutput: true, tokensOut: 10 });
+	release.resolve();
+	await flushing;
+	assert.equal(writes.length, 2);
+	assert.deepEqual(writes[1], history.snapshot());
+	assert.equal(writes[1].tokensIn, 768);
+	assert.equal(writes[1].tokensOut, 74);
+});
+
+test('a sustained file history writer persists without explicit flush and never postpones the first deadline', async t => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const values = [];
+	const history = createHistory({ get() {} }, assert.fail, {
+		update: async (_, value) => values.push(value.requests)
+	});
+	for (let i = 0; i < 10; i++) { history.start(); t.mock.timers.tick(4); }
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(values, [10]);
+	await history.flush();
+	assert.deepEqual(values, [10]);
+});
+
+test('large history scans bound filesystem concurrency and preserve sorted model order', async () => {
+	const harness = historyFileHarness();
+	let active = 0, peak = 0;
+	for (let i = 31; i >= 0; i--) {
+		const key = i.toString().padStart(2, '0');
+		harness.set('usageHistory.window.v3.' + key + '.json', { requests: 1, modelUsage: [{ name: key, requests: 1 }] });
+	}
+	const stat = harness.adapter.stat;
+	harness.adapter.stat = async name => {
+		peak = Math.max(peak, ++active);
+		if (name.includes('00.json')) await new Promise(resolve => setImmediate(resolve));
+		else await Promise.resolve();
+		active--;
+		return stat(name);
+	};
+	const history = createHistory({ get() {} }, assert.fail, harness.store());
+	await history.reload();
+	assert.ok(peak > 1 && peak <= 8);
+	assert.equal(history.snapshot().requests, 32);
+	assert.deepEqual(history.snapshot().modelUsage.map(row => row.name), Array.from({ length: 32 }, (_, i) => String(i).padStart(2, '0')));
+});
+
 test('final stream cache usage settles once and persists model costs', async () => {
 	const stats = createStats(58379);
 	const request = recordRequest(stats, Buffer.from('{"model":"DeepSeek-V4.1-Flash"}'), Date.parse('2026-10-08T00:00:00Z'));
@@ -51,7 +115,7 @@ test('final stream cache usage settles once and persists model costs', async () 
 
 test('stream diagnostics preserve reasoning variants, metadata and newline counts across chunk boundaries', () => {
 	const request = recordRequest(createStats(58379), Buffer.from('{"model":"sample"}'));
-	const parser = createUsageParser('text/event-stream', request);
+	const parser = createUsageParser('text/event-stream', request, { formatting: true });
 	const deltas = [{ content: 'first\nsecond\n' }, { reasoning: 'analysis' },
 		{ cot_summary: 'summary', content: 'third\n' }, { reasoning_text: 'analysis' },
 		{ reasoning_content: 'analysis' }, { thinking: 'analysis', cot_id: 'id' },
@@ -426,6 +490,19 @@ test('history totals persist in one validated cache without rereading unchanged 
 	assert.equal(files.size, 3);
 });
 
+test('confirming a cold or cached history preview skips the duplicate dashboard refresh', async () => {
+	const harness = historyFileHarness();
+	harness.set('usageHistory.window.v3.1111.json', { requests: 3, tokensIn: 20 });
+	for (let i = 0; i < 2; i++) {
+		const history = createHistory({ get() {} }, assert.fail, harness.store());
+		const previews = [];
+		const changed = await history.reload(() => previews.push(history.snapshot().requests));
+		assert.deepEqual(previews, [3]);
+		assert.equal(changed, false);
+		assert.equal(history.snapshot().tokensIn, 20);
+	}
+});
+
 test('cached total appears before slow directory validation and only changed windows are reread', async () => {
 	const harness = historyFileHarness();
 	const legacy = { requests: 10, tokensIn: 100, tokensOut: 1 };
@@ -446,7 +523,7 @@ test('cached total appears before slow directory validation and only changed win
 	assert.equal(cached.requests, 13);
 	assert.equal(cached.tokensIn, 120);
 	assert.equal(history.state(), 'ready');
-	release(); await loading;
+	release(); assert.equal(await loading, true);
 	assert.equal(history.snapshot().requests, 16);
 	assert.equal(history.snapshot().tokensIn, 130);
 	assert.equal(history.snapshot().tokensOut, 10);

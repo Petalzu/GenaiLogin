@@ -320,66 +320,64 @@ function dashboardHtml(initialState = null) {
                 }, 1000);
             }
         };
-        const renderedLists = new Map();
-        const listChanged = (id, rows) => {
-            const value = JSON.stringify(rows);
-            if (renderedLists.get(id) === value) return false;
-            renderedLists.set(id, value);
-            return true;
-        };
         const money = value => Number(value).toFixed(6);
         const costText = usage => money(usage.costMin);
         const cacheRate = usage => usage.cacheInputTokens > 0 ? (100 * usage.cachedTokens / usage.cacheInputTokens).toFixed(1) + '%' : '--';
-        function renderUsage(id, rows) {
-            if (!listChanged(id, rows)) return;
+        // Rows are ordered by first use. Reuse their cells even if a reload changes the order.
+        function rowRenderer(id, rowClass, tags, emptyText, emptyClass, update) {
             const list = byId(id);
-            list.replaceChildren();
-            for (const usage of rows) {
-                const row = document.createElement('div');
-                row.className = 'usage-row';
-                const title = document.createElement('strong');
-                const tokens = number(usage.tokensIn) + number(usage.tokensOut);
-                title.textContent = usage.name + ' · ' + formatTokens(tokens) + ' tok';
-                const detail = document.createElement('small');
-                detail.textContent = 'IN ' + (usage.inputUsageReports ? formatTokens(usage.tokensIn) : '--') + ' / OUT ' + (usage.outputUsageReports ? formatTokens(usage.tokensOut) : '--') +
-                    ' · 缓存命中 ' + cacheRate(usage);
-                const cost = document.createElement('small');
-                cost.textContent = usage.pricedReports ? '估算 USD ' + costText(usage) : '未定价';
-                row.append(title, detail, cost);
-                list.append(row);
-            }
-            if (!rows.length) {
-                const note = document.createElement('p');
-                note.className = 'usage-note';
-                note.textContent = '暂无用量';
-                list.append(note);
-            }
+            const slots = [];
+            let previous;
+            return rows => {
+                if (!rows.length) {
+                    if (previous?.length === 0) return;
+                    slots.length = 0;
+                    const note = document.createElement(emptyClass === 'usage-note' ? 'p' : 'div');
+                    note.className = emptyClass;
+                    note.textContent = emptyText;
+                    list.replaceChildren(note);
+                } else {
+                    if (!slots.length) list.replaceChildren();
+                    while (slots.length > rows.length) slots.pop().row.remove();
+                    for (let i = 0; i < rows.length; i++) {
+                        if (!slots[i]) {
+                            const row = document.createElement('div');
+                            row.className = rowClass;
+                            const cells = tags.map(tag => document.createElement(tag));
+                            row.append(...cells);
+                            list.append(row);
+                            slots.push({ row, cells });
+                        }
+                        update(slots[i].cells, rows[i], previous?.[i]);
+                    }
+                }
+                previous = rows;
+            };
         }
-        function renderModels(models) {
-            if (!listChanged('model-list', models)) return;
-            const list = byId('model-list');
-            list.replaceChildren();
-            setText('model-count', String(models.length));
-            if (!models.length) {
-                const empty = document.createElement('div');
-                empty.className = 'empty-models';
-                empty.textContent = '还没有聊天请求';
-                list.append(empty);
-                return;
-            }
-            for (const model of models) {
-                const row = document.createElement('div');
-                row.className = 'model-row';
-                const name = document.createElement('span');
-                name.className = 'model-name';
-                name.textContent = model.name;
-                const count = document.createElement('span');
-                count.className = 'model-count';
-                count.textContent = formatNumber(model.requests) + ' 次';
-                row.append(name, count);
-                list.append(row);
-            }
+        function updateUsage([title, detail, cost], usage, old) {
+            if (old && old.name === usage.name && old.tokensIn === usage.tokensIn && old.tokensOut === usage.tokensOut &&
+                old.inputUsageReports === usage.inputUsageReports && old.outputUsageReports === usage.outputUsageReports &&
+                old.cachedTokens === usage.cachedTokens && old.cacheInputTokens === usage.cacheInputTokens &&
+                old.pricedReports === usage.pricedReports && old.costMin === usage.costMin) return;
+            const tokens = number(usage.tokensIn) + number(usage.tokensOut);
+            setProperty(title, 'textContent', usage.name + ' · ' + formatTokens(tokens) + ' tok');
+            setProperty(detail, 'textContent', 'IN ' + (usage.inputUsageReports ? formatTokens(usage.tokensIn) : '--') +
+                ' / OUT ' + (usage.outputUsageReports ? formatTokens(usage.tokensOut) : '--') + ' · 缓存命中 ' + cacheRate(usage));
+            setProperty(cost, 'textContent', usage.pricedReports ? '估算 USD ' + costText(usage) : '未定价');
         }
+        const usageList = id => rowRenderer(id, 'usage-row', ['strong', 'small', 'small'], '暂无用量', 'usage-note', updateUsage);
+        const renderTokens = usageList('token-breakdown');
+        const renderHistory = usageList('history-breakdown');
+        const renderCosts = rowRenderer('cost-breakdown', 'usage-row', ['strong', 'small'], '暂无用量', '', ([title, value], usage, old) => {
+            if (old && old.name === usage.name && old.pricedReports === usage.pricedReports && old.costMin === usage.costMin) return;
+            setProperty(title, 'textContent', usage.name);
+            setProperty(value, 'textContent', usage.pricedReports ? 'USD ' + costText(usage) : '未定价');
+        });
+        const renderModels = rowRenderer('model-list', 'model-row', ['span', 'span'], '还没有聊天请求', 'empty-models', ([name, count], model, old) => {
+            if (!old) { name.className = 'model-name'; count.className = 'model-count'; }
+            if (!old || old.name !== model.name) setProperty(name, 'textContent', model.name);
+            if (!old || old.requests !== model.requests) setProperty(count, 'textContent', formatNumber(model.requests) + ' 次');
+        });
         function render(data) {
             snapshot = data;
             const isConnected = connected(data);
@@ -416,28 +414,21 @@ function dashboardHtml(initialState = null) {
             const outputKnown = number(data.outputUsageReports ?? data.usageReports) > 0;
             setText('token-detail', 'IN 输入：' + (inputKnown ? formatTokens(data.tokensIn) : '--') + '\\nOUT 输出：' + (outputKnown ? formatTokens(data.tokensOut) : '--'));
             const usageRows = Array.isArray(data.modelUsage) ? data.modelUsage : [];
-            renderUsage('token-breakdown', usageRows, number(data.tokensIn) + number(data.tokensOut));
-            const cache = usageRows.reduce((total, usage) => ({ cachedTokens: total.cachedTokens + number(usage.cachedTokens), cacheInputTokens: total.cacheInputTokens + number(usage.cacheInputTokens), cacheReports: total.cacheReports + number(usage.cacheReports) }), { cachedTokens: 0, cacheInputTokens: 0, cacheReports: 0 });
+            renderTokens(usageRows);
+            renderCosts(usageRows);
+            const cache = { cachedTokens: 0, cacheInputTokens: 0, cacheReports: 0 };
+            let cost = 0, priced = false, unpriced = false;
+            for (const usage of usageRows) {
+                cache.cachedTokens += number(usage.cachedTokens);
+                cache.cacheInputTokens += number(usage.cacheInputTokens);
+                cache.cacheReports += number(usage.cacheReports);
+                if (usage.pricedReports) { priced = true; cost += number(usage.costMin); }
+                else unpriced = true;
+            }
             setText('cache-value', cacheRate(cache));
             setText('cache-detail', '缓存报告 ' + cache.cacheReports + '/' + number(data.requests) + ' 次');
-            const costs = usageRows.reduce((total, usage) => ({ costMin: total.costMin + number(usage.costMin), costMax: total.costMax + number(usage.costMax), pricedReports: total.pricedReports + number(usage.pricedReports), timedReports: total.timedReports + number(usage.timedReports) }), { costMin: 0, costMax: 0, pricedReports: 0, timedReports: 0 });
-            setText('cost-value', costs.pricedReports ? costText(costs) : '--');
-            setText('cost-detail', usageRows.some(usage => !usage.pricedReports) ? '已计价模型合计' : '所有模型合计');
-            const costList = byId('cost-breakdown');
-            if (listChanged('cost-breakdown', usageRows)) {
-                costList.replaceChildren();
-                for (const usage of usageRows) {
-                    const row = document.createElement('div');
-                    row.className = 'usage-row';
-                    const title = document.createElement('strong');
-                    title.textContent = usage.name;
-                    const value = document.createElement('small');
-                    value.textContent = usage.pricedReports ? 'USD ' + costText(usage) : '未定价';
-                    row.append(title, value);
-                    costList.append(row);
-                }
-                if (!usageRows.length) costList.textContent = '暂无用量';
-            }
+            setText('cost-value', priced ? money(cost) : '--');
+            setText('cost-detail', unpriced ? '已计价模型合计' : '所有模型合计');
             const keepalive = data.keepalive || {};
             const expiring = keepalive.expiresAt && keepalive.expiresAt - Date.now() <= 60000;
             const phases = { 'checking-session': '正在验证保存的会话', 'opening-browser': '正在启动 Edge', 'webui-entry': '正在打开 GENAI 登录页', credentials: '正在提交 UMPASS 登录',
@@ -446,6 +437,7 @@ function dashboardHtml(initialState = null) {
                 mode === 'connecting' ? '正在准备会话' :
                 duoUnavailable ? (keepalive.state === 'checking' ? 'Duo 连接失败，正在复查会话' :
                     keepalive.nextCheckAt ? 'Duo 连接失败，将自动复查会话' : 'Duo 连接失败，网络恢复后请重新连接') :
+                keepalive.reason === 'mfa-timeout' ? (keepalive.nextCheckAt ? '验证超时，后台将复查会话' : '验证超时，请重新连接并完成验证') :
                 keepalive.state === 'needs-login' ? '验证未完成，请重新连接' :
                 keepalive.reason === 'upstream-session-valid' ? '会话有效，可重试模型请求' :
                 keepalive.reason === 'upstream-unavailable' ? (keepalive.state === 'checking' ? '正在检查上游连接' :
@@ -464,14 +456,20 @@ function dashboardHtml(initialState = null) {
                 (keepalive.expiresAt ? ' · 会话到期 ' + formatClock(keepalive.expiresAt) : ' · 会话到期时间未知'));
             setText('sync-text', '同步 ' + formatClock(Date.now()));
             setText('uptime-value', isConnected ? formatDuration(Date.now() - data.connectedAt) : '--');
-            renderModels(Array.isArray(data.models) ? data.models : []);
+            const models = Array.isArray(data.models) ? data.models : [];
+            setText('model-count', String(models.length));
+            renderModels(models);
             const history = data.history;
             const historyPending = !history && data.historyState === 'loading';
             const historyRows = Array.isArray(history?.modelUsage) ? history.modelUsage : [];
-            renderUsage('history-breakdown', historyRows, number(history?.tokensIn) + number(history?.tokensOut));
-            const historyCost = historyRows.reduce((total, usage) => total + (usage.pricedReports ? number(usage.costMin) : 0), 0);
-            setText('history-cost', '估算 USD ' + (historyRows.some(usage => usage.pricedReports) ? money(historyCost) : '--'));
-            setProperty(byId('history-cost'), 'title', historyRows.some(usage => !usage.pricedReports) ? '含未计价模型，未计价部分未计入合计' : '所有模型估算合计');
+            renderHistory(historyRows);
+            let historyCost = 0, historyPriced = false, historyUnpriced = false;
+            for (const usage of historyRows) {
+                if (usage.pricedReports) { historyPriced = true; historyCost += number(usage.costMin); }
+                else historyUnpriced = true;
+            }
+            setText('history-cost', '估算 USD ' + (historyPriced ? money(historyCost) : '--'));
+            setProperty(byId('history-cost'), 'title', historyUnpriced ? '含未计价模型，未计价部分未计入合计' : '所有模型估算合计');
             setText('history-tokens', history && (history.inputUsageReports || history.outputUsageReports) ? formatTokens(number(history.tokensIn) + number(history.tokensOut)) + ' tok' : '--');
             setText('history-detail', history ? history.inputUsageReports + history.outputUsageReports
                 ? '调用 ' + formatNumber(history.requests) + ' 次 · IN ' + (history.inputUsageReports ? formatTokens(history.tokensIn) : '--') + ' · OUT ' + (history.outputUsageReports ? formatTokens(history.tokensOut) : '--')
@@ -486,7 +484,6 @@ function dashboardHtml(initialState = null) {
         if (initialState) render(initialState);
         document.addEventListener('visibilitychange', syncUptimeTimer);
         vscode.postMessage({ command: 'ready' });
-        requestAnimationFrame(() => requestAnimationFrame(() => vscode.postMessage({ command: 'painted' })));
     </script>
 </body>
 </html>`;

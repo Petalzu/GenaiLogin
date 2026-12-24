@@ -3,10 +3,16 @@ const { fork } = require('node:child_process');
 const { Cookie, Session, retryAfterMilliseconds, ORIGIN } = require('./auth');
 const { waitForSignal } = require('./bridge-stream');
 
+const parentLoginDeadline = Object.assign(new Error('Browser login timed out'), { name: 'TimeoutError' });
+
+function temporaryVerificationFailure(error) {
+    return error.code === 'SESSION_UNAVAILABLE' ? [429, 502, 503, 504].includes(error.status) :
+        ['SESSION_CHECK_TIMEOUT', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+            'BROWSER_SESSION_TRANSPORT'].includes(error.cause?.code || error.code);
+}
+
 function retryableSessionFailure(error) {
-    if (error.retryAfterMs > 10000) return false;
-    return error.code === 'SESSION_UNAVAILABLE' ? [502, 503, 504].includes(error.status) :
-        ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'BROWSER_SESSION_TRANSPORT'].includes(error.cause?.code || error.code);
+    return !(error.retryAfterMs > 10000) && error.status !== 429 && error.code !== 'SESSION_CHECK_TIMEOUT' && temporaryVerificationFailure(error);
 }
 
 async function checkBrowserSession(session, signal, trace, fetch) {
@@ -35,27 +41,46 @@ async function checkBrowserSession(session, signal, trace, fetch) {
     }
 }
 
-function isolatedBrowserLogin(session, credentials, bounded, signal, trace, keepOpen, headless) {
+function isolatedBrowserLogin(session, credentials, bounded, signal, trace, keepOpen, headless, onVerificationDeferred) {
     return new Promise((resolve, reject) => {
         const child = fork(__filename, [], { execArgv: [], windowsHide: true,
             env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
         let verified = false, returned = false, failure, closing = false;
         let importing = Promise.resolve(), resolveExit;
         const exited = new Promise(resolve => { resolveExit = resolve; });
+        const deadlineExpired = () => bounded.aborted && bounded.reason !== signal?.reason;
         const close = () => {
-            if (!closing && child.connected) { closing = true; child.send({ type: 'abort' }, () => {}); }
+            if (!closing && child.connected) {
+                closing = true;
+                child.send({ type: 'abort', deadline: deadlineExpired() }, () => {});
+            }
             return exited;
         };
         const release = () => { bounded.removeEventListener('abort', close); signal?.removeEventListener('abort', close); };
+        const importCookies = async cookies => {
+            bounded.throwIfAborted();
+            for (const cookie of cookies) await session.jar.setCookie(Cookie.fromJSON(cookie), ORIGIN);
+            bounded.throwIfAborted();
+        };
+        const messageError = message => Object.assign(new Error(message.message), {
+            name: message.name, code: message.code, status: message.status,
+            retryAfterMs: message.retryAfterMs, retryAuthentication: message.retryAuthentication
+        });
         bounded.addEventListener('abort', close, { once: true });
         child.on('message', message => {
             if (message.type === 'trace') trace(message.value);
-            if (message.type === 'error') failure = Object.assign(new Error(message.message), { name: message.name, code: message.code, status: message.status, retryAfterMs: message.retryAfterMs, retryAuthentication: message.retryAuthentication });
+            if (message.type === 'error') failure = messageError(message);
+            if (message.type === 'verification-deferred' && onVerificationDeferred && !keepOpen) {
+                importing = importCookies(message.cookies).then(() => {
+                    const error = messageError(message);
+                    onVerificationDeferred(error);
+                    returned = true;
+                    // The worker still owns Edge cleanup. Session checks can continue while it closes.
+                    reject(error);
+                }).catch(error => { failure = error; void close(); });
+            }
             if (message.type === 'verified') {
-                importing = (async () => {
-                    bounded.throwIfAborted();
-                    for (const cookie of message.cookies) await session.jar.setCookie(Cookie.fromJSON(cookie), ORIGIN);
-                    bounded.throwIfAborted();
+                importing = importCookies(message.cookies).then(async () => {
                     verified = true;
                     if (keepOpen) {
                         bounded.removeEventListener('abort', close);
@@ -64,7 +89,7 @@ function isolatedBrowserLogin(session, credentials, bounded, signal, trace, keep
                         returned = true;
                         resolve(close);
                     }
-                })().catch(error => { failure = error; void close(); });
+                }).catch(error => { failure = error; void close(); });
             }
         });
         child.on('error', error => { failure = error; });
@@ -73,12 +98,13 @@ function isolatedBrowserLogin(session, credentials, bounded, signal, trace, keep
             resolveExit();
             await importing;
             if (returned) return;
-            if (bounded.aborted) reject(bounded.reason);
+            if (bounded.aborted) reject(deadlineExpired() && failure?.code === 'MFA_TIMEOUT' ? failure : bounded.reason);
             else if (failure) reject(failure);
             else if (verified && code === 0) resolve();
             else reject(new Error('Browser authentication process exited before verification'));
         });
-        child.send({ kind: 'genai-browser-login', saved: JSON.stringify(session.jar.toJSON()), credentials, keepOpen, headless }, error => {
+        child.send({ kind: 'genai-browser-login', saved: JSON.stringify(session.jar.toJSON()), credentials,
+            keepOpen, headless, allowDeferredVerification: Boolean(onVerificationDeferred) && !keepOpen }, error => {
             if (error) { failure = error; child.kill(); }
         });
         if (bounded.aborted) void close();
@@ -95,7 +121,8 @@ function authenticationLocation(url) {
 
 const isDuoOrigin = origin => /^https:\/\/api-[0-9a-f]{8}\.duosecurity\.com$/.test(origin);
 
-async function browserLogin(session, credentials, signal, trace = () => {}, launcher, keepOpen = false, headless = true, { force = false, recoverSession = false } = {}) {
+async function browserLogin(session, credentials, signal, trace = () => {}, launcher, keepOpen = false, headless = true,
+    { force = false, recoverSession = false, onVerificationDeferred } = {}) {
     if (keepOpen && !signal) throw new Error('Diagnostic browser requires disconnect signal');
     const bounded = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(180000)]);
     bounded.throwIfAborted();
@@ -120,7 +147,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
         }
     }
     bounded.throwIfAborted();
-    if (!launcher) return isolatedBrowserLogin(session, credentials, bounded, signal, trace, keepOpen, headless);
+    if (!launcher) return isolatedBrowserLogin(session, credentials, bounded, signal, trace, keepOpen, headless, onVerificationDeferred);
     launcher ??= require('playwright-core').chromium;
     let browser;
     let retained = false;
@@ -132,7 +159,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
     const close = () => { release(); return closing ??= browser?.close().catch(() => {}); };
     bounded.addEventListener('abort', close, { once: true });
     try {
-        trace(headless ? 'Starting temporary headless Edge' : 'Starting temporary visible Edge (diagnostic)');
+        trace(headless ? 'Starting temporary headless Edge' : keepOpen ? 'Starting temporary visible Edge (diagnostic)' : 'Starting temporary visible Edge');
         browser = await launcher.launch({ channel: 'msedge', headless, timeout: 30000 });
         bounded.throwIfAborted();
         const context = await browser.newContext();
@@ -148,7 +175,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             for (const cookie of cookies) {
                 await session.jar.setCookie(new Cookie({ key: cookie.name, value: cookie.value, domain: cookie.domain.replace(/^\./, ''), hostOnly: !cookie.domain.startsWith('.'), path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly, sameSite: cookie.sameSite.toLowerCase(), expires: cookie.expires > 0 ? new Date(cookie.expires * 1000) : 'Infinity' }), ORIGIN);
             }
-            return cookies.some(cookie => cookie.name === 'token' && cookie.value);
+            return cookies.find(cookie => cookie.name === 'token' && cookie.value)?.value;
         };
         const page = await context.newPage();
         let navigationVersion = 0;
@@ -186,14 +213,16 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             if (frame !== page.mainFrame()) return;
             navigationVersion++;
             visitedDuo ||= isDuoOrigin(new URL(frame.url()).origin);
-            inspectAt = Date.now() + 10000;
-            trace(`Authentication navigation: ${authenticationLocation(frame.url())}`);
+            if (!headless) {
+                inspectAt = Date.now() + 10000;
+                trace(`Authentication navigation: ${authenticationLocation(frame.url())}`);
+            }
         });
         page.on('response', response => {
             if (!response.request().isNavigationRequest() || response.frame() !== page.mainFrame()) return;
-            trace(`Authentication response: ${authenticationLocation(response.url())} status=${response.status()}`);
             const origin = new URL(response.url()).origin;
             const status = response.status();
+            if (!headless || status >= 400) trace(`Authentication response: ${authenticationLocation(response.url())} status=${status}`);
             visitedDuo ||= isDuoOrigin(origin);
             navigationFailure = undefined;
             if (isDuoOrigin(origin) && (status === 408 || status === 429 || status >= 500)) {
@@ -210,7 +239,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
         page.on('requestfailed', request => {
             if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
             const code = /\b(ERR_[A-Z0-9_]+)\b/.exec(request.failure()?.errorText || '')?.[1] || 'UNKNOWN';
-            trace(`Authentication navigation failed: ${authenticationLocation(request.url())} code=${code}`);
+            if (!headless || code !== 'ERR_ABORTED') trace(`Authentication navigation failed: ${authenticationLocation(request.url())} code=${code}`);
             if (code !== 'ERR_ABORTED' && code !== 'UNKNOWN' && isDuoOrigin(new URL(request.url()).origin)) {
                 visitedDuo = true;
                 navigationFailure = Object.assign(new Error('Could not reach the Duo MFA page'), { code: 'DUO_UNAVAILABLE' });
@@ -288,14 +317,22 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
                 }
             }
             if (origin === ORIGIN) {
-                const hasToken = await importCookies();
-                if (hasToken) phase = 'verify-session';
+                const token = await importCookies();
+                if (token) phase = 'verify-session';
                 let verified = false;
                 try {
-                    if (hasToken) verified = await checkBrowserSession(session, bounded, trace, fetchSession);
+                    if (token) verified = await checkBrowserSession(session, bounded, trace, fetchSession);
                 } catch (error) {
                     bounded.throwIfAborted();
-                    if (error.code !== 'SESSION_NAVIGATION_INTERRUPTED') throw error;
+                    if (error.code !== 'SESSION_NAVIGATION_INTERRUPTED') {
+                        if (!keepOpen && onVerificationDeferred && temporaryVerificationFailure(error) &&
+                            !savedCookies.some(cookie => cookie.key === 'token' && cookie.value === token)) {
+                            error.retryAuthentication = !submitted && !visitedDuo;
+                            trace('Browser session verification deferred after temporary failure');
+                            onVerificationDeferred(error);
+                        }
+                        throw error;
+                    }
                     trace('Session check interrupted by navigation; waiting for identity callback');
                     await delay(1000, undefined, { signal: bounded });
                     continue;
@@ -326,7 +363,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
                     }
                 }
             }
-            if (Date.now() >= inspectAt) {
+            if (!headless && Date.now() >= inspectAt) {
                 inspectAt = Date.now() + 15000;
                 const state = await page.evaluate(() => {
                     const visible = element => !!element.getClientRects().length;
@@ -346,7 +383,15 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
             await delay(1000, undefined, { signal: bounded });
         }
     } catch (error) {
-        if (!bounded.aborted && navigationFailure?.code === 'DUO_UNAVAILABLE') {
+        const deadlineExpired = bounded.aborted && (bounded.reason !== signal?.reason || bounded.reason === parentLoginDeadline);
+        if (deadlineExpired) {
+            error = bounded.reason;
+            if ((submitted || visitedDuo) && phase !== 'verify-session' && phase !== 'genai-callback') {
+                error = Object.assign(new Error('Identity verification timed out before returning to GENAI'), {
+                    name: 'TimeoutError', code: 'MFA_TIMEOUT'
+                });
+            }
+        } else if (!bounded.aborted && navigationFailure?.code === 'DUO_UNAVAILABLE') {
             phase = 'duo-navigation';
             error = navigationFailure;
         }
@@ -354,7 +399,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
         if (navigationCode) error.code = navigationCode;
         else if (/^[A-Z0-9_]+$/.test(error.cause?.code || '')) error.code = error.cause.code;
         error.retryAuthentication = !submitted && !visitedDuo && !bounded.aborted;
-        const code = bounded.aborted ? bounded.reason?.name : error.code || error.name;
+        const code = bounded.aborted && error.code !== 'MFA_TIMEOUT' ? bounded.reason?.name : error.code || error.name;
         trace(`Browser login failed: phase=${phase} code=${typeof code === 'string' && /^[A-Za-z0-9_]+$/.test(code) ? code : 'UNKNOWN'}`);
         throw error;
     } finally {
@@ -369,14 +414,14 @@ if (require.main === module && typeof process.send === 'function') process.once(
     let retained;
     const finish = () => { if (process.connected) process.disconnect(); };
     const send = message => { if (process.connected) process.send(message, () => {}); };
-    const abort = () => {
-        controller.abort();
+    const abort = reason => {
+        controller.abort(reason);
         if (retained) void retained().finally(finish);
     };
-    process.on('disconnect', abort);
+    process.on('disconnect', () => abort());
     process.on('message', message => {
         if (message.type !== 'abort') return;
-        abort();
+        abort(message.deadline ? parentLoginDeadline : undefined);
     });
     void (async () => {
         const session = new Session(options.saved);
@@ -387,13 +432,19 @@ if (require.main === module && typeof process.send === 'function') process.once(
             imported.set(JSON.stringify([cookie.domain, cookie.path, cookie.key]), cookie.toJSON());
             return cookie;
         };
+        const errorDetails = error => ({ name: error.name, code: error.code, message: error.message,
+            status: error.status, retryAfterMs: error.retryAfterMs, retryAuthentication: error.retryAuthentication });
+        const onVerificationDeferred = options.allowDeferredVerification ? error => {
+            send({ type: 'verification-deferred', ...errorDetails(error), cookies: [...imported.values()] });
+        } : undefined;
         try {
             retained = await browserLogin(session, options.credentials, controller.signal,
-                value => send({ type: 'trace', value }), require('playwright-core').chromium, options.keepOpen, options.headless, { force: true });
+                value => send({ type: 'trace', value }), require('playwright-core').chromium, options.keepOpen, options.headless,
+                { force: true, onVerificationDeferred });
             send({ type: 'verified', cookies: [...imported.values()] });
             if (!retained || controller.signal.aborted) { await retained?.(); finish(); }
         } catch (error) {
-            send({ type: 'error', name: error.name, code: error.code, message: error.message, status: error.status, retryAfterMs: error.retryAfterMs, retryAuthentication: error.retryAuthentication });
+            send({ type: 'error', ...errorDetails(error) });
             finish();
         }
     })();
