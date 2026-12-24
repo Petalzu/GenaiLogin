@@ -5,71 +5,11 @@ const { isDeepSeekModel } = require('./deepseek-model.cjs');
 
 let stopActive;
 
-class DashboardProvider {
-	constructor(getState, actions, onError, onVisibility) {
-		this.onVisibility = onVisibility;
-		this.getState = getState;
-		this.actions = actions;
-		this.onError = onError;
-		this.view = undefined;
-		this.revision = 0;
-		this.messageSubscription = undefined;
-		this.disposeSubscription = undefined;
-	}
-
-	resolveWebviewView(view) {
-		this.dispose();
-		this.view = view;
-		view.webview.options = { enableScripts: true };
-		this.messageSubscription = view.webview.onDidReceiveMessage(message => {
-			if (message?.command === 'ready' || message?.command === 'refresh') {
-				this.refresh();
-				return;
-			}
-			const action = this.actions[message?.command];
-			if (action) Promise.resolve(action()).catch(this.onError);
-		});
-		view.webview.html = require('./dashboard.cjs').dashboardHtml(this.getState());
-		this.visibilitySubscription = view.onDidChangeVisibility(() => {
-			if (view.visible) this.refresh();
-			this.onVisibility(view.visible);
-		});
-		this.disposeSubscription = view.onDidDispose(() => this.dispose());
-		this.onVisibility(view.visible);
-	}
-
-	refreshUsage() {
-		this.revision++;
-		if (!this.view?.visible || this.usageTimer || this.refreshView) return;
-		this.usageTimer = setTimeout(() => this.refresh(), 32);
-		this.usageTimer.unref?.();
-	}
-
-	refresh() {
-		this.revision++;
-		clearTimeout(this.usageTimer);
-		this.usageTimer = undefined;
-		const view = this.view;
-		if (!view?.visible || this.refreshView === view) return;
-		this.refreshView = view;
-		queueMicrotask(() => {
-			if (this.refreshView !== view) return;
-			this.refreshView = undefined;
-			if (this.view === view && view.visible) view.webview.postMessage({ type: 'state', data: this.getState() });
-		});
-	}
-
-	dispose() {
-		clearTimeout(this.usageTimer);
-		this.usageTimer = undefined;
-		this.onVisibility(false);
-		this.visibilitySubscription?.dispose();
-		this.messageSubscription?.dispose();
-		this.disposeSubscription?.dispose();
-		this.visibilitySubscription = this.messageSubscription = this.disposeSubscription = undefined;
-		this.refreshView = undefined;
-		this.view = undefined;
-	}
+// The Harness client polls state. Track revisions without a VS Code Webview.
+class StateRevision {
+	revision = 0;
+	refresh() { this.revision++; }
+	refreshUsage() { this.refresh(); }
 }
 
 // The platform answers image generation with its internal file descriptors
@@ -319,7 +259,7 @@ async function activate(context) {
 					return;
 				}
 				const revision = controlState.revision;
-				const brief = !dashboard?.view?.visible;
+				const brief = true;
 				const known = !brief && previousSnapshot && sharedStateFreshness?.revision === revision &&
 					Date.now() < sharedStateFreshness.refreshAt && sharedStateFreshness.token;
 				const payload = await require('./shared-control.cjs').requestSharedState(stats.port, 'status', {
@@ -371,11 +311,6 @@ async function activate(context) {
 	const reloadHistory = () => {
 		const refreshHistory = (changed = true) => { if (changed && !syncDisposed) dashboard?.refresh(); };
 		void getHistory().reload(refreshHistory).then(refreshHistory);
-	};
-	const setSyncVisible = visible => {
-		if (!visible || syncDisposed) return;
-		reloadHistory();
-		void syncSharedState();
 	};
 	const configurationInProgress = () => controlState?.mode === 'configuring' && controlState.expiresAt > Date.now();
 	const beginConfiguration = async (revision, instance) => {
@@ -1519,13 +1454,6 @@ async function activate(context) {
 			if (pending && pendingActions.get('connect') === pending) { pendingActions.delete('connect'); dashboard?.refresh(); }
 		}
 	};
-	let configuringModels = false;
-	const models = async () => {
-		if (configuringModels) return;
-		configuringModels = true;
-		try { await require('./copilot-config.cjs').configureModels(stats.port); }
-		finally { configuringModels = false; }
-	};
 	const port = async () => {
 		try {
 			const configuration = vscode.workspace.getConfiguration('genai-login');
@@ -1624,7 +1552,7 @@ async function activate(context) {
 		sharedState = undefined;
 		await startListener();
 	};
-	const actions = { connect, diagnose, credentials, models, port, disconnect, clear: async () => {
+	const actions = { connect, diagnose, credentials, port, disconnect, clear: async () => {
 		const target = await configurationTarget();
 		const version = connectionVersion;
 		const answer = await vscode.window.showWarningMessage('清除保存的账号和 Cookie？', { modal: true, detail: '当前连接将断开，账号和 Cookie 将删除。历史用量保留；此操作不会撤销服务器端会话。' }, '清除凭据');
@@ -1664,9 +1592,9 @@ async function activate(context) {
 			try { await actions[name](); } catch (error) { await reportError(error); }
 		}));
 	}
-	dashboard = new DashboardProvider(stateSnapshot, actions, reportError, setSyncVisible);
+	dashboard = new StateRevision();
 	context.subscriptions.push({ dispose: () => { syncDisposed = true; clearInterval(syncTimer); syncController.abort(); } });
-	context.subscriptions.push(vscode.window.registerWebviewViewProvider('genai-login.session', dashboard, { webviewOptions: { retainContextWhenHidden: false } }), { dispose: () => dashboard.dispose() }, { dispose: stop });
+	context.subscriptions.push({ dispose: stop });
 	syncTimer = setInterval(() => syncSharedState().catch(error => trace(`Shared connection sync failed: code=${transportCode(error)}`, 'shared-status-sync')), sharedStatusPollMs);
 	syncTimer.unref?.();
 	await startListener().catch(error => {

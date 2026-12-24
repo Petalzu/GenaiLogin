@@ -120,10 +120,23 @@ window.__ModuleLoader__.load({
 		}
 
 		function Modal({ title, onClose, children, actions, disabled }) {
+			const dialog = useRef(null);
+			useEffect(() => {
+				const panel = dialog.current;
+				if (!panel.contains(document.activeElement)) panel.querySelector('input,button')?.focus();
+			}, []);
+			function trapFocus(event) {
+				if (event.key !== 'Tab') return;
+				const fields = dialog.current.querySelectorAll('button:enabled,input:enabled');
+				if (!fields.length) { event.preventDefault(); return; }
+				const first = fields[0], last = fields[fields.length - 1];
+				if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+				if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+			}
 			return h('div', {
 				className: 'gd-modal-backdrop',
 				onMouseDown: event => { if (event.target === event.currentTarget && !disabled) onClose(); },
-			}, h('section', { className: 'gd-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+			}, h('section', { ref: dialog, onKeyDown: trapFocus, className: 'gd-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
 				h('div', { className: 'gd-modal-head' }, h('h2', null, title),
 					h('button', { className: 'gd-modal-close', type: 'button', onClick: onClose, disabled, 'aria-label': '关闭' }, '×')),
 				h('div', { className: 'gd-modal-body' }, children),
@@ -145,10 +158,24 @@ window.__ModuleLoader__.load({
 			const [portValue, setPortValue] = useState('58380');
 			const [username, setUsername] = useState('');
 			const [password, setPassword] = useState('');
-			const [copied, setCopied] = useState(false);
+			const [copied, setCopied] = useState(null);
+			const opener = useRef(null);
+			useEffect(() => {
+				if (!modal) {
+					setUsername('');
+					setPassword('');
+					setModalError(null);
+					opener.current?.focus();
+					opener.current = null;
+				}
+			}, [modal]);
+			useEffect(() => {
+				if (!copied) return;
+				const timer = setTimeout(() => setCopied(null), 2500);
+				return () => clearTimeout(timer);
+			}, [copied]);
 			const busyRef = useRef(null);
-			const snapshotRef = useRef(null);
-			snapshotRef.current = snapshot;
+
 			busyRef.current = busy;
 
 			useEffect(() => {
@@ -203,6 +230,7 @@ window.__ModuleLoader__.load({
 			const handleError = useCallback(error => {
 				if (error?.code === 'NEED_CREDENTIALS') {
 					setActionError(null);
+					opener.current = document.activeElement;
 					setModal({ kind: 'credentials' });
 					return;
 				}
@@ -211,6 +239,7 @@ window.__ModuleLoader__.load({
 
 			const run = useCallback(async (name, payload, { close = false, noticeText, keepErrorInModal = false } = {}) => {
 				if (busyRef.current) return undefined;
+				busyRef.current = name;
 				setBusy(name);
 				setActionError(null);
 				if (modal) setModalError(null);
@@ -222,27 +251,30 @@ window.__ModuleLoader__.load({
 					return value;
 				} catch (error) {
 					if (keepErrorInModal) setModalError(error?.message || '操作失败');
-					handleError(error);
+					else handleError(error);
 					return undefined;
 				} finally {
+					busyRef.current = null;
 					setBusy(null);
 				}
 			}, [ctx, modal, handleError]);
 
 			const openModal = kind => {
 				setModalError(null);
-				setCopied(false);
+				opener.current = document.activeElement;
+				setCopied(null);
 				if (kind === 'port') setPortValue(String(snapshot?.port ?? 58380));
 				if (kind === 'credentials') { setUsername(''); setPassword(''); }
 				setModal({ kind });
 			};
 
-			const copyConnection = async () => {
+			const copyConnection = async (field = 'all') => {
 				const text = `Base URL: http://127.0.0.1:${snapshot?.port ?? 58380}/v1\nAPI Key: ${BRIDGE_KEY}\nModel: ${MODEL_ID}`;
 				try {
-					await navigator.clipboard.writeText(text);
-					setCopied(true);
-					setTimeout(() => setCopied(false), 2500);
+					const values = { all: text, Model: MODEL_ID, 'Base URL': 'http://127.0.0.1:' + (snapshot?.port ?? 58380) + '/v1', 'API Key': BRIDGE_KEY };
+					await navigator.clipboard.writeText(values[field]);
+					setModalError(null);
+					setCopied(field);
 				} catch {
 					setModalError('无法访问剪贴板，请手动复制连接信息。');
 				}
@@ -270,7 +302,7 @@ window.__ModuleLoader__.load({
 			const warning = data.sessionPersistence === 'error' || ['error', 'retrying', 'needs-login'].includes(data.keepalive?.state) ||
 				(data.keepalive?.expiresAt && data.keepalive.expiresAt - Date.now() <= 60000);
 			const dotClass = 'gd-status-dot ' + (busyState ? 'gd-busy' : mode === 'error' ? 'gd-error' : warning ? 'gd-warning' : isConnected ? 'gd-connected' : '');
-			const statusLabel = mode === 'disconnected' && data.listening ? '待命' : ({ connected: '已连接', disconnected: '未连接', connecting: '正在连接', authenticating: '正在登录', error: '请求暂时失败' }[mode] || '未连接');
+			const statusLabel = loadError ? '状态同步失败' : !snapshot ? '正在读取状态' : mode === 'disconnected' && data.listening ? '待命' : ({ connected: '已连接', disconnected: '未连接', connecting: '正在连接', authenticating: '正在登录', error: '请求暂时失败' }[mode] || '未连接');
 			const hasUsage = number(data.usageReports) > 0;
 			const inputKnown = number(data.inputUsageReports ?? data.usageReports) > 0;
 			const outputKnown = number(data.outputUsageReports ?? data.usageReports) > 0;
@@ -305,7 +337,7 @@ window.__ModuleLoader__.load({
 			const lastCheck = keepalive.nextCheckAt ? '下次检查 ' + formatClock(keepalive.nextCheckAt) : '保活：尚未安排';
 			const lastCheckTitle = '上次检查 ' + formatClock(keepalive.lastCheckAt) + (keepalive.expiresAt ? ' · 会话到期 ' + formatClock(keepalive.expiresAt) : ' · 会话到期时间未知');
 			const sessionWarning = data.sessionPersistence === 'error';
-			const busyNotice = busy ? ({ connect: '正在连接 GENAI…', diagnose: '正在打开可见诊断…', disconnect: '正在断开…', credentials: '正在保存账号…', clear: '正在清除数据…', port: '正在更新端口…', setDefaultModel: '正在保存默认模型…' }[busy] || '正在处理…') : null;
+			const busyNotice = busy ? ({ connect: '正在连接 GENAI…', diagnose: '正在打开可见诊断…', disconnect: '正在断开…', saveCredentials: '正在保存账号…', clear: '正在清除数据…', port: '正在更新端口…', setDefaultModel: '正在保存默认模型…' }[busy] || '正在处理…') : null;
 
 			const errorActions = [
 				h('button', { key: 'logs', type: 'button', className: 'gd-btn', onClick: () => { setModalError(null); setModal({ kind: 'logs' }); } }, '查看日志'),
@@ -445,9 +477,9 @@ window.__ModuleLoader__.load({
 						],
 					},
 					modalError ? h('p', { className: 'gd-error-text', role: 'alert' }, modalError) : null,
-					h('p', { className: 'gd-hint' }, '使用澳门大学 UMPASS 账号与 Duo 验证登录 GENAI。账号和密码保存在 DSH 凭据库，不会写入配置文件或日志。'),
-					h(Field, { label: 'UMPASS 账号' }, h('input', { className: 'gd-input', type: 'text', autoComplete: 'username', value: username, autoFocus: true, disabled: Boolean(busy), onChange: event => setUsername(event.target.value), onKeyDown: event => { if (event.key === 'Enter') saveCredentials(); } })),
-					h(Field, { label: 'UMPASS 密码' }, h('input', { className: 'gd-input', type: 'password', autoComplete: 'current-password', value: password, disabled: Boolean(busy), onChange: event => setPassword(event.target.value), onKeyDown: event => { if (event.key === 'Enter') saveCredentials(); } })),
+					h('p', { className: 'gd-hint' }, '使用澳门大学 UMPASS 账号与 Duo 验证登录 GENAI。账号仅保存到 DSH 凭据库。服务不可用时无法保存。'),
+					h(Field, { label: 'UMPASS 账号' }, h('input', { className: 'gd-input', type: 'text', autoComplete: 'username', value: username, autoFocus: true, disabled: Boolean(busy), onChange: event => setUsername(event.target.value), onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) event.currentTarget.closest('.gd-modal').querySelector('input[type=password]').focus(); } })),
+					h(Field, { label: 'UMPASS 密码' }, h('input', { className: 'gd-input', type: 'password', autoComplete: 'current-password', value: password, disabled: Boolean(busy), onChange: event => setPassword(event.target.value), onKeyDown: event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) saveCredentials(); } })),
 					h('p', { className: 'gd-hint' }, '保存后会清除旧 Cookie 并断开当前连接；请重新连接 GENAI 完成 UMPASS / Duo 验证。此操作不会清除历史用量。'));
 				}
 				if (modal.kind === 'clear') {
@@ -475,11 +507,14 @@ window.__ModuleLoader__.load({
 					h('p', { className: 'gd-hint' }, '日志仅包含脱敏的阶段、状态码与传输错误，不记录账号、密码、Cookie、认证链接或对话正文。'));
 				}
 				if (modal.kind === 'models') {
+					const copyField = (name, value) => h('dd', null, h('code', null, value),
+						h('button', { type: 'button', className: 'gd-copy', 'aria-label': '复制 ' + name,
+							onClick: () => copyConnection(name) }, copied === name ? '已复制' : '复制'));
 					const setDefault = () => { void run('setDefaultModel', {}, { keepErrorInModal: true, noticeText: '已将 DeepSeek-V4.1-Flash-1214 设为 DSH 默认模型。' }); };
 					return h(Modal, {
 						title: 'DeepSeek 模型', onClose: () => !busy && setModal(null), disabled: Boolean(busy),
 						actions: [
-							h('button', { key: 'copy', type: 'button', className: 'gd-btn', onClick: copyConnection }, copied ? '已复制连接信息' : '复制连接信息'),
+							h('button', { key: 'copy', type: 'button', className: 'gd-btn', onClick: () => copyConnection() }, copied === 'all' ? '已复制连接信息' : '复制连接信息'),
 							h('button', { key: 'default', type: 'button', className: 'gd-btn gd-btn-primary', onClick: setDefault, disabled: Boolean(busy) || isDefault }, busy === 'setDefaultModel' ? '正在保存…' : isDefault ? '已是 DSH 默认模型' : '设为 DSH 默认模型'),
 							h('button', { key: 'close', type: 'button', className: 'gd-btn', onClick: () => setModal(null), disabled: Boolean(busy) }, '关闭'),
 						],
@@ -491,13 +526,13 @@ window.__ModuleLoader__.load({
 					),
 					h('dl', { className: 'gd-kv' },
 						h('dt', null, 'Provider'), h('dd', null, h('code', null, 'genai')),
-						h('dt', null, 'Model'), h('dd', null, h('code', null, MODEL_ID)),
+						h('dt', null, 'Model'), copyField('Model', MODEL_ID),
 						h('dt', null, '推理强度'), h('dd', null, 'off / low / medium / high / max（默认 max）'),
 						h('dt', null, '输入模态'), h('dd', null, 'text / image'),
 						h('dt', null, '上下文窗口'), h('dd', null, '917,504 tokens'),
 						h('dt', null, '最大输出'), h('dd', null, '131,072 tokens'),
-						h('dt', null, 'Base URL'), h('dd', null, h('code', null, 'http://127.0.0.1:' + (data.port ?? 58380) + '/v1')),
-						h('dt', null, 'API Key'), h('dd', null, h('code', null, BRIDGE_KEY))
+						h('dt', null, 'Base URL'), copyField('Base URL', 'http://127.0.0.1:' + (data.port ?? 58380) + '/v1'),
+						h('dt', null, 'API Key'), copyField('API Key', BRIDGE_KEY)
 					),
 					h('p', { className: 'gd-hint' }, '当前 DSH 默认模型：' + (defaultModel ? defaultModel.provider + ' / ' + defaultModel.model + (defaultModel.reasoningEffort ? ' / ' + defaultModel.reasoningEffort : '') : '未设置') + '。'),
 					h('p', { className: 'gd-hint' }, '插件自动把 DeepSeek 路由注册到 DSH；不需要修改 Copilot 配置。外部 OpenAI 兼容客户端可使用上面的 Base URL 与固定兼容密钥。'));

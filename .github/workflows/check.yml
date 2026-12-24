@@ -1,0 +1,24 @@
+name: Check deepseek-harness
+on:
+  push:
+    branches: [deepseek-harness]
+  pull_request:
+    branches: [deepseek-harness]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: git diff --exit-code -- client.js
+      - run: npm test

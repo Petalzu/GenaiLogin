@@ -63,63 +63,25 @@ function createSettingsStore(file) {
 	};
 }
 
-function createSecrets({ credentials, dataDir, logger }) {
-	const file = path.join(dataDir, 'secrets.json');
-	let memory = {};
-	try {
-		const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-		if (raw && typeof raw === 'object') memory = raw;
-	} catch {}
-	let writing = Promise.resolve();
-	const persist = () => {
-		writing = writing.catch(() => {}).then(async () => {
-			await fsp.mkdir(path.dirname(file), { recursive: true });
-			const temporary = `${file}.${process.pid}.tmp`;
-			await fsp.writeFile(temporary, JSON.stringify(memory), { encoding: 'utf8', mode: 0o600 });
-			await fsp.rename(temporary, file);
-		});
-		return writing;
-	};
+function createSecrets({ credentials }) {
 	const keyFor = name => name === 'credentials' ? ACCOUNT_KEY : SESSION_KEY;
-	const decodeRecord = (name, record) => {
-		if (!record) return undefined;
-		if (record.kind === 'grant') {
-			return JSON.stringify(record.payload);
-		}
-		return record.key;
-	};
+	const unavailable = () => Object.assign(new Error('DSH 凭据库不可用，请检查服务后重试。'), { code: 'CREDENTIAL_STORE_UNAVAILABLE' });
 	return {
 		async get(name) {
-			if (credentials) {
-				try {
-					const record = await credentials.readRecord(keyFor(name));
-					const value = decodeRecord(name, record);
-					if (value !== undefined) return value;
-				} catch (error) {
-					logger?.warn?.(`GENAI DeepSeek: credential read failed (${error?.code || 'unknown'}); using local fallback`);
-				}
-			}
-			return memory[name];
+			if (!credentials) return undefined;
+			const record = await credentials.readRecord(keyFor(name));
+			if (!record) return undefined;
+			return record.kind === 'grant' ? JSON.stringify(record.payload) : record.key;
 		},
 		async store(name, value) {
-			if (credentials) {
-				let payload;
-				try { payload = JSON.parse(value); } catch { payload = value; }
-				await credentials.modifyRecord(keyFor(name), () => ({ kind: 'grant', payload }));
-				return;
-			}
-			memory[name] = value;
-			await persist();
+			if (!credentials) throw unavailable();
+			const payload = JSON.parse(value);
+			await credentials.modifyRecord(keyFor(name), () => ({ kind: 'grant', payload }));
 		},
 		async delete(name) {
-			if (credentials) {
-				await credentials.deleteRecord(keyFor(name));
-				return;
-			}
-			delete memory[name];
-			await persist();
+			if (!credentials) throw unavailable();
+			await credentials.deleteRecord(keyFor(name));
 		},
-		async flush() { await writing.catch(() => {}); },
 	};
 }
 
@@ -149,7 +111,7 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 	const settingsFile = path.join(dataDir, 'settings.json');
 	fs.mkdirSync(dataDir, { recursive: true });
 	const settings = createSettingsStore(settingsFile);
-	const secrets = createSecrets({ credentials, dataDir, logger });
+	const secrets = createSecrets({ credentials });
 	const traceLines = [];
 	const trace = line => {
 		traceLines.push(line);
@@ -228,18 +190,6 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 		}
 	};
 
-	const ensureDefaultModel = async () => {
-		if (!agentDefaultModel) return;
-		try {
-			const selection = agentDefaultModel.currentSelection?.();
-			if (selection && (selection.provider !== PROVIDER_ID || selection.model !== DEEPSEEK_MODEL_ID)) {
-				await agentDefaultModel.saveSelection({ provider: PROVIDER_ID, model: DEEPSEEK_MODEL_ID, reasoningEffort: 'max' });
-			}
-		} catch (error) {
-			logger?.warn?.(`GENAI DeepSeek: could not ensure the DSH default model: ${error?.message || error}`);
-		}
-	};
-
 	async function restartLegacy() {
 		try { await deactivate(); } catch {}
 		const next = await activate(shimHandle.context);
@@ -291,6 +241,7 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 			return { ok: true, started: true };
 		},
 		async saveCredentials(payload) {
+			if (!credentials) return { ok: false, code: 'CREDENTIAL_STORE_UNAVAILABLE', message: 'DSH 凭据库不可用，未保存账号。' };
 			const username = typeof payload?.username === 'string' ? payload.username.trim() : '';
 			const password = typeof payload?.password === 'string' ? payload.password : '';
 			if (!username || !password) return { ok: false, code: 'INVALID_CREDENTIALS', message: '请输入 UMPASS 账号和密码。' };
@@ -353,7 +304,7 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 	const call = async (endpoint, payload) => {
 		if (endpoint === 'state') return actions.state();
 		const action = actions[endpoint];
-		if (!action) throw Object.assign(new Error('未知操作'), { code: 'UNKNOWN_ACTION' });
+		if (!Object.hasOwn(actions, endpoint) || typeof action !== 'function') throw Object.assign(new Error('未知操作'), { code: 'UNKNOWN_ACTION' });
 		const result = await action(payload);
 		if (result && result.ok === false) return result;
 		return result ?? { ok: true };
@@ -366,7 +317,6 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 	});
 	await ensureBridgeCredential();
 	registerProvider(settings.get('port', DEFAULT_SETTINGS.port));
-	await ensureDefaultModel();
 	if (connection) {
 		rpcDispose = connection.rpc.handle('/genai-deepseek', async (endpoint, payload) => {
 			try {
@@ -387,7 +337,7 @@ async function createHost({ ctx, dataDir = defaultDataDir(), logger = console })
 			try { await rpcDispose?.(); } catch {}
 			try { registration?.(); } catch {}
 			await settings.flush();
-			await secrets.flush();
+
 		},
 	};
 }

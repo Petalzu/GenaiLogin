@@ -7,5 +7,5 @@ const template = await readFile(path.join(root, 'src', 'client.template.js'), 'u
 const css = await readFile(path.join(root, 'src', 'client.css'), 'utf8');
 const marker = "/*__CSS__*/ ''";
 if (!template.includes(marker)) throw new Error('client template is missing its CSS placeholder');
-await writeFile(path.join(root, 'client.js'), template.replace(marker, JSON.stringify(css)), 'utf8');
+await writeFile(path.join(root, 'client.js'), template.replaceAll('\r\n', '\n').replace(marker, () => JSON.stringify(css.replaceAll('\r\n', '\n'))), 'utf8');
 console.log('Built client.js');
