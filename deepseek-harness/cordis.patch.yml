@@ -1,0 +1,3 @@
+- insert:
+    - id: genai-deepseek
+      name: '@local/genai-deepseek'

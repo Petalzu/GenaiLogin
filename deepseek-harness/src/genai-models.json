@@ -1,0 +1,24 @@
+{
+	"name": "GENAI DeepSeek",
+	"vendor": "customendpoint",
+	"apiKey": "local-browser-session",
+	"apiType": "chat-completions",
+	"models": [
+		{
+			"id": "DeepSeek-V4.1-Flash-1214",
+			"name": "GENAI / DeepSeek-V4.1-Flash-1214",
+			"requestHeaders": { "Authorization": "Bearer local-browser-session" },
+			"url": "http://127.0.0.1:58380/v1/chat/completions",
+			"toolCalling": true,
+			"vision": true,
+			"thinking": true,
+			"supportsReasoningEffort": ["none", "low", "high", "xhigh", "max"],
+			"reasoningEffortFormat": "chat-completions",
+			"maxInputTokens": 917504,
+			"maxOutputTokens": 131072
+		}
+	],
+	"settings": {
+		"DeepSeek-V4.1-Flash-1214": { "reasoningEffort": "max" }
+	}
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GENAI DeepSeek",
+    "description": "Sign in to University of Macau GENAI with UMPASS and Duo, expose only DeepSeek models through the local OpenAI-compatible bridge and the DSH `genai` model route, and track usage and estimated cost in the **GENAI DeepSeek** sidebar dashboard. Use **连接 GENAI**, **账号设置**, **设置端口**, **DeepSeek 模型**, **断开连接**, **清除数据**, and **可见诊断** in the dashboard. External clients use `http://127.0.0.1:58380/v1` and the fixed compatibility key `local-browser-session`. Credentials are kept in DSH credentials; Microsoft Edge, an authorized UMPASS account, and Duo verification are required. Non-DeepSeek models and image generation are not supported."
+  }
+}

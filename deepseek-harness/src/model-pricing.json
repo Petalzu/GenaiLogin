@@ -1,0 +1,6 @@
+{
+  "checkedAt": "2026-10-08",
+  "unit": "USD per 1M tokens",
+  "exchangeRate": { "CNYPerUSD": 6.711932, "date": "2026-10-07", "source": "https://open.er-api.com/v6/latest/USD" },
+  "models": {}
+}

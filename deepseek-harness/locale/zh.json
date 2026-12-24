@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GENAI DeepSeek",
+    "description": "使用 UMPASS 与 Duo 登录澳门大学 GENAI，通过本地 OpenAI 兼容桥接与 DSH 的 `genai` 模型路由仅接入 DeepSeek 模型，并在 **GENAI DeepSeek** 侧栏仪表盘查看连接、用量与估算费用。在仪表盘中使用 **连接 GENAI**、**账号设置**、**设置端口**、**DeepSeek 模型**、**断开连接**、**清除数据** 和 **可见诊断**。外部客户端使用 `http://127.0.0.1:58380/v1` 和固定兼容密钥 `local-browser-session`。账号密码保存在 DSH 凭据库；需要 Microsoft Edge、有效的 UMPASS 账号与 Duo 验证。不支持非 DeepSeek 模型与图片生成。"
+  }
+}
