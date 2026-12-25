@@ -3,8 +3,8 @@ const assert = require('node:assert/strict');
 const { chromium } = require('../../auth/node_modules/playwright-core');
 const path = require('node:path');
 
-test('Edge: keyboard, feedback and narrow layouts', async t => {
-    const browser = await chromium.launch({ channel: 'msedge' });
+test('Desktop UI: keyboard, feedback and narrow layouts', async t => {
+    const browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
     t.after(() => browser.close());
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
@@ -58,7 +58,9 @@ test('Edge: keyboard, feedback and narrow layouts', async t => {
             }
         } };
     });
-    await page.goto('http://127.0.0.1/');
+    // A cold hosted runner can take longer to load the first document.
+    // Keep the shorter timeout for subsequent UI interactions.
+    await page.goto('http://127.0.0.1/', { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.getByText('待命', { exact: true }).waitFor();
     for (const width of [240, 360, 1200]) {
         await page.setViewportSize({ width, height: 740 });

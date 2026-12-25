@@ -3,9 +3,9 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-test('packaged helper verifies a synthetic session through intercepted Edge', () => {
+test('packaged helper verifies a synthetic session with browser requests intercepted', () => {
     const helper = path.resolve(process.env.GENAI_TEST_HELPER || path.join(__dirname, '../../auth/auth-helper.cjs'));
-    const result = spawnSync(process.execPath, ['--require', path.join(__dirname, 'mock-edge.cjs'), helper], {
+    const result = spawnSync(process.env.GENAI_TEST_NODE || process.execPath, ['--require', path.join(__dirname, 'mock-edge.cjs'), helper], {
         input: JSON.stringify({ credentials: { username: 'mock', password: 'mock' } }),
         timeout: 45000, encoding: 'utf8', windowsHide: true
     });

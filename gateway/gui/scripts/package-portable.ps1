@@ -1,4 +1,5 @@
 #Requires -Version 7.0
+param([switch]$WithRuntime)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Windows x64 build required.' }
 $gui = Split-Path $PSScriptRoot
@@ -8,7 +9,8 @@ $name = "GENAI-Login-$version-windows-x64"
 $output = New-Item -Force -ItemType Directory "$release/bundle/portable"
 $destination = Join-Path $output.FullName "$name.zip"
 $tempZip = "$destination.$([guid]::NewGuid()).tmp"
-$manifest = Get-Content "$gui/src-tauri/bundle.windows.json" -Raw | ConvertFrom-Json -AsHashtable
+$config = if ($WithRuntime) { 'target/desktop.json' } else { 'bundle.windows.json' }
+$manifest = Get-Content "$gui/src-tauri/$config" -Raw | ConvertFrom-Json -AsHashtable
 $archive = [IO.Compression.ZipFile]::Open($tempZip, 'Create')
 function Add-PortableFile([string]$Source, [string]$Relative) {
     $entry = "$name/" + $Relative.Replace('\','/')

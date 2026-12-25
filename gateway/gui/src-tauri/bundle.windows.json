@@ -3,6 +3,7 @@
     "resources": {
       "../../target/release/genai-login-gateway.exe": "genai-login-gateway.exe",
       "../../auth/auth-helper.cjs": "auth/auth-helper.cjs",
+      "../../auth/package.json": "auth/package.json",
       "../../auth/auth.js": "auth/auth.js",
       "../../auth/auth-forms.js": "auth/auth-forms.js",
       "../../auth/browser-auth.js": "auth/browser-auth.js",

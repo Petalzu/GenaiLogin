@@ -1,41 +1,148 @@
-name: Check main
+name: Desktop builds and releases
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish the verified desktop version to GitHub Releases from main
+        default: false
 permissions:
   contents: read
+
 jobs:
-  check:
-    runs-on: windows-latest
-    timeout-minutes: 40
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - name: Validate desktop manifests and choose native runners
+        id: plan
+        run: node gateway/gui/scripts/desktop.mjs plan
+      - name: Test release checks
+        run: node --test gateway/gui/scripts/desktop.test.mjs
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: Build ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      DESKTOP_TARGET: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
+      - name: Install Tauri and Secret Service build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libdbus-1-dev libssl-dev libxdo-dev patchelf libfuse2t64
       - run: npm ci --prefix gateway/auth
       - run: npm ci --prefix gateway/gui
       - run: npm test --prefix gateway/auth
       - run: cargo fmt --manifest-path gateway/Cargo.toml --check
       - run: cargo fmt --manifest-path gateway/gui/src-tauri/Cargo.toml --check
       - run: cargo test --locked --manifest-path gateway/Cargo.toml --release
-      - run: npm run package:windows --prefix gateway/gui
-      - name: Verify portable Windows layout
+      - name: Bundle desktop, gateway and authentication runtime
+        run: npm run package:desktop --prefix gateway/gui
+      - name: Create the portable Windows ZIP
+        if: runner.os == 'Windows'
+        run: ./gateway/gui/scripts/package-portable.ps1 -WithRuntime
+      - name: Test packaged components and desktop UI
+        id: verify
+        run: node gateway/gui/scripts/verify-desktop.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: desktop-${{ matrix.id }}
+          path: ${{ steps.verify.outputs.directory }}/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  checksums:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          path: release
+          merge-multiple: true
+      - name: Require every expected package before generating SHA-256
+        run: node gateway/gui/scripts/desktop.mjs checksums
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-checksums
+          path: release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, checksums]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: desktop-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-*
+          path: release
+          merge-multiple: true
+      - name: Verify files and publish this exact main commit
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          ./gateway/gui/scripts/package-portable.ps1
-          Expand-Archive gateway/gui/src-tauri/target/release/bundle/portable/*.zip "$env:RUNNER_TEMP/portable"
-          Set-Location (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64").FullName
-          if (!(Test-Path ./genai-login-gui.exe)) { throw 'Missing GUI' }
-          ./genai-login-gateway.exe --version
-          if ($LASTEXITCODE) { throw 'Gateway failed' }
-          node -e "require('./auth/auth.js'); require('./auth/browser-auth.js'); require('./auth/node_modules/playwright-core')"
-      - run: |
-          $env:GENAI_TEST_HELPER = (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64/auth/auth-helper.cjs").FullName
-          $env:GENAI_TEST_GATEWAY = (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64/genai-login-gateway.exe").FullName
-          cargo test --release --locked --manifest-path gateway/gui/src-tauri/Cargo.toml --lib port_change_preserves_listener_on_conflict -- --ignored
-          if ($LASTEXITCODE) { throw 'Port switch failed' }
-          node --test gateway/gui/test/*.test.cjs
+          set -euo pipefail
+          tag="GenaiLogin-v$VERSION"
+          sha256sum --strict -c SHA256SUMS.txt
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA" || {
+            echo "::error::main changed during the build. Run again on the new commit."
+            exit 1
+          }
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$existing"; then
+            echo "::error::The tag already exists. Choose a new desktop version."
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ### 选择下载文件
+          - Windows x64 推荐安装版 **-setup.exe**。也可选 **.msi** 或完整解压 **.zip** 后打开 genai-login-gui.exe。
+          - macOS 苹果芯片选 **macos-arm64.dmg**，Intel 选 **macos-x64.dmg**。将应用拖入“应用程序”。
+          - Linux x64 可选 **.deb** 或 **.AppImage**。AppImage 需要执行权限，登录需要系统密钥环服务。
+
+          已包含 Node.js。登录需安装 Edge 或 Chrome，并按学校要求完成 UMPASS 和 Duo 验证。Windows 界面还需要 WebView2。
+          本版没有受信任的发布者签名或 Apple 公证，系统可能提示警告。请核对来源与 SHA256SUMS.txt，保留系统安全设置。
+          NOTES
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GenaiLogin v$VERSION" --latest --notes-file "$RUNNER_TEMP/notes.md" \
+            GENAI-Login-* SHA256SUMS.txt

@@ -159,8 +159,15 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
     const close = () => { release(); return closing ??= browser?.close().catch(() => {}); };
     bounded.addEventListener('abort', close, { once: true });
     try {
-        trace(headless ? 'Starting temporary headless Edge' : keepOpen ? 'Starting temporary visible Edge (diagnostic)' : 'Starting temporary visible Edge');
-        browser = await launcher.launch({ channel: 'msedge', headless, timeout: 30000 });
+        trace(headless ? 'Starting temporary headless browser' : 'Starting temporary visible browser');
+        const channel = process.platform === 'win32' ? 'msedge' : 'chrome';
+        try {
+            browser = await launcher.launch({ channel, headless, timeout: 30000 });
+        } catch (error) {
+            // Only fall back at launch, before navigation or submitting credentials.
+            if (bounded.aborted || !/not found|doesn't exist/i.test(error.message)) throw error;
+            browser = await launcher.launch({ channel: channel === 'msedge' ? 'chrome' : 'msedge', headless, timeout: 30000 });
+        }
         bounded.throwIfAborted();
         const context = await browser.newContext();
         const savedCookies = await session.jar?.getCookies?.(ORIGIN) || [];
@@ -348,7 +355,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
                             release();
                             if (require.main === module && process.connected) process.disconnect();
                         });
-                        trace('Diagnostic mode: Edge retained until Disconnect');
+                        trace('Diagnostic mode: browser retained until Disconnect');
                         return close;
                     }
                     return;
@@ -405,7 +412,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
         throw error;
     } finally {
         bounded.removeEventListener('abort', close);
-        if (browser && !retained) { await close(); trace('Temporary Edge closed'); }
+        if (browser && !retained) { await close(); trace('Temporary browser closed'); }
     }
 }
 

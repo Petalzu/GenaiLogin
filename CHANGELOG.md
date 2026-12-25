@@ -2,8 +2,10 @@
 
 The [VS Code extension](https://github.com/Petalzu/GenaiLogin/blob/vscode/CHANGELOG.md) and [Harness plugin](https://github.com/Petalzu/GenaiLogin/tree/deepseek-harness) have separate release histories.
 
-## Unreleased · 0.0.1
+## 0.0.1 · 2026-12-25
 
+- Native Windows, macOS and Linux package builds with an opt-in GitHub Release and SHA-256 checksums.
+- Bundled Node.js runtime for desktop releases and support for login using Edge or Chrome.
 - Configurable listener port, optional startup connection and automatic standby after 30 minutes of inactivity.
 - Windows helper path fixes, long session storage in Credential Manager and more specific authentication errors.
 - Portable Windows ZIP and signing verification for installers.

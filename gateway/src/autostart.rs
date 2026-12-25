@@ -46,12 +46,19 @@ pub fn is_enabled() -> Result<bool> {
 }
 
 fn executable() -> Result<PathBuf> {
+    // AppImage mounts the running executable under a temporary directory.
+    #[cfg(target_os = "linux")]
+    if let Some(image) = env::var_os("APPIMAGE").map(PathBuf::from) {
+        if image.is_absolute() && image.is_file() {
+            return Ok(image);
+        }
+    }
     env::current_exe().context("locate gateway executable")
 }
 
 #[allow(unreachable_code)]
 fn install() -> Result<()> {
-    let gui = executable()?
+    let gui = env::current_exe()?
         .file_stem()
         .is_some_and(|name| name == "genai-login-gui");
     let args = if gui {

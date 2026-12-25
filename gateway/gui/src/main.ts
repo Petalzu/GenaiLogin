@@ -224,10 +224,10 @@ let editingPort = false;
 const defaultIdleMinutes = 30;
 let editingIdle = false;
 const diagnostics: Record<string, string> = {
-  NODE_START: '无法启动 Node.js，请确认已安装 Node.js 24 并重新打开程序。',
+  NODE_START: '无法启动登录运行时，请重新安装或完整解压程序。开发版需要 Node.js 24。',
   HELPER_MISSING: '找不到登录脚本，请完整解压程序及 auth 文件夹。',
-  HELPER_FAILED: '登录组件启动失败，请检查 Node.js 版本和 auth 文件夹是否完整。',
-  EDGE_START: '无法启动 Edge，请检查 Edge 安装和临时目录写入权限。',
+  HELPER_FAILED: '登录组件启动失败，请检查 auth 文件夹和运行时是否完整。',
+  EDGE_START: '无法启动浏览器，请确认已安装 Edge 或 Chrome，且临时目录可写。',
   CREDENTIALS_REJECTED: 'UMPASS 拒绝了登录，请在账号与设置中重新保存账号和密码。',
   MFA_TIMEOUT: 'Duo 验证超时，请重新连接并在手机上确认。',
   DUO_UNAVAILABLE: '无法访问 Duo 验证页，请检查网络后再试。',

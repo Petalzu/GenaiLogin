@@ -14,17 +14,22 @@ An independent community desktop app and command-line reverse proxy for the Univ
 
 Each checkout is self-contained. If you run the VS Code bridge too, set one of the listeners to a different port. The extension's release history is on [vscode](https://github.com/Petalzu/GenaiLogin/blob/vscode/CHANGELOG.md).
 
-## Quick start on Windows
+## Download the desktop app
 
-Version 0.0.1 is a development build. Install Rust with the MSVC toolchain, Visual Studio C++ Build Tools and Windows SDK, Node.js 24 with npm, Microsoft Edge and WebView2. Run these commands from the repository root.
+Download **GenaiLogin** from [GitHub Releases](https://github.com/Petalzu/GenaiLogin/releases). Desktop tags start with `GenaiLogin-v`. Releases with only a VSIX belong to the VS Code extension.
 
-```sh
-npm ci --prefix gateway/auth
-npm ci --prefix gateway/gui
-npm run package:windows --prefix gateway/gui
-```
+| System | Choose one download | How to start |
+| --- | --- | --- |
+| Windows x64 | `windows-x64-setup.exe`, `.msi` or `.zip` | Run an installer or extract the entire ZIP and open `genai-login-gui.exe`. WebView2 is required. |
+| macOS, Apple silicon | `macos-arm64.dmg` | Drag GENAI Login into Applications and open it there. |
+| macOS, Intel | `macos-x64.dmg` | Drag GENAI Login into Applications and open it there. |
+| Linux x64 | `.deb` or `.AppImage` | Install the Debian package or mark the AppImage executable and open it. Use a desktop with an unlocked Secret Service keyring. |
 
-Find the MSI and NSIS installers in `gateway/gui/src-tauri/target/release/bundle/`. Keep Node.js on PATH and Edge installed on the machine running the app. The Windows packages include the authentication scripts and their npm dependencies. The desktop app has not been validated on Linux or macOS.
+Desktop release packages include Node.js and the login helper. You need a standard installation of Microsoft Edge or Google Chrome for sign-in. No compiler or editor is needed. Linux builds target Ubuntu 24.04. The AppImage may require FUSE 2. macOS builds target 13.5 or later.
+
+Check the filename and SHA-256 against `SHA256SUMS.txt` in the same release. The automated builds have no trusted publisher signature or Apple notarization. Your system may warn or block the download. Keep system security protections enabled.
+
+## First connection
 
 1. Open **GENAI Login**. **待命** means the local listener is ready. Use **账号与设置 → 监听端口** to choose a port from 1024 to 65535, even if the default port is occupied. Select **应用** to verify and save the new listener. This interrupts existing requests on the previous desktop listener. Update your clients to the displayed Base URL.
 2. Open **UMPASS 账号**, save your credentials to the system keyring and select **连接 GENAI**. Complete Duo when prompted.
@@ -33,7 +38,7 @@ Find the MSI and NSIS installers in `gateway/gui/src-tauri/target/release/bundle
 
 ## Windows without an installer
 
-After the Windows build, run `./gateway/gui/scripts/package-portable.ps1` with PowerShell 7. Extract the entire ZIP from `gateway/gui/src-tauri/target/release/bundle/portable/` to a writable folder and open `genai-login-gui.exe`. Keep the gateway and auth folder alongside it. Node.js, Edge and WebView2 are still required. Settings and credentials remain in the normal per-user locations.
+Extract the entire release ZIP to a writable folder. Keep the gateway and `auth` folder alongside the GUI. Settings and credentials remain in the normal per-user locations.
 
 This avoids the NSIS temporary extraction step if Setup reports “Error writing temporary file”. Check free space and whether your user can write to the Windows temporary directory. If `icacls` reports Low Mandatory Level on the installer, rebuild from trusted source in a normal user workspace. Low-integrity processes cannot write to ordinary medium-integrity folders. The ZIP does not establish publisher trust. Keep SmartScreen enabled.
 
@@ -45,7 +50,7 @@ Set **空闲后自动待命** to 1–1440 minutes. The default is 30 minutes. Ch
 
 ## CLI and API
 
-For a development session install the auth dependencies above, then run the following in separate terminals. The password prompt reads from the terminal.
+For a development session follow the [build instructions](CONTRIBUTING.md), then run the following in separate terminals. The password prompt reads from the terminal.
 
 ```sh
 cargo run --locked --manifest-path gateway/Cargo.toml -- credentials set YOUR_UMPASS_USERNAME
@@ -70,7 +75,7 @@ The listener is for trusted local clients. The shared compatibility key is publi
 
 ## Windows signing
 
-Local builds are unsigned. Windows can display an unknown publisher warning. Do not turn off system security settings. For a trusted Windows x64 build, install the Windows SDK signing tools, make SignTool available on PATH, and use a code signing certificate already trusted by the target systems. After installing both sets of npm dependencies above, use PowerShell 7 from the repository root.
+Windows can display an unknown publisher warning. Do not turn off system security settings. For a trusted Windows x64 build, install the Windows SDK signing tools, make SignTool available on PATH, and use a code signing certificate already trusted by the target systems. After installing both sets of npm dependencies in [Contributing](CONTRIBUTING.md), use PowerShell 7 from the repository root. This separate signing script requires system Node.js on the destination computer.
 
 ```powershell
 ./gateway/gui/scripts/package-signed.ps1 -Thumbprint $env:GENAI_SIGN_THUMBPRINT -TimestampUrl $env:GENAI_TIMESTAMP_URL

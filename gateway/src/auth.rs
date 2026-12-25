@@ -441,7 +441,7 @@ impl AuthManager {
 
     async fn authenticate(&self, input: Value) -> Result<AuthSnapshot> {
         let helper = helper_path().context(LoginFailure("HELPER_MISSING"))?;
-        let mut command = Command::new("node");
+        let mut command = Command::new(node_runtime(&helper));
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         let mut child = command
@@ -518,6 +518,31 @@ impl std::fmt::Display for LoginFailure {
 }
 
 impl std::error::Error for LoginFailure {}
+
+fn node_runtime(helper: &std::path::Path) -> PathBuf {
+    // Finder and desktop launchers often have no developer tools on PATH.
+    // Keep source checkouts and standalone CLI installs working with system Node.
+    if let Some(auth) = helper.parent() {
+        let runtime = auth.join("runtime");
+        if runtime.is_dir() {
+            return runtime.join(if cfg!(windows) { "node.exe" } else { "node" });
+        }
+    }
+    PathBuf::from("node")
+}
+
+#[test]
+fn packaged_helper_prefers_private_node_even_when_incomplete() {
+    let dir = std::env::temp_dir().join(format!("genai-runtime-{}", uuid::Uuid::new_v4()));
+    let helper = dir.join("auth-helper.cjs");
+    let runtime = dir.join("runtime");
+    assert_eq!(node_runtime(&helper), PathBuf::from("node"));
+    std::fs::create_dir_all(&runtime).unwrap();
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    assert_eq!(node_runtime(&helper), runtime.join(name));
+    std::fs::remove_dir(runtime).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
 
 fn helper_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("GENAI_LOGIN_AUTH_HELPER").map(PathBuf::from) {

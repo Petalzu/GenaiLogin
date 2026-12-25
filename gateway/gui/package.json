@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
+    "package:desktop": "cargo build --locked --release --manifest-path ../Cargo.toml && node scripts/desktop.mjs prepare && tauri build --config src-tauri/target/desktop.json -- --locked",
     "package:windows": "cargo build --locked --release --manifest-path ../Cargo.toml && tauri build --config src-tauri/bundle.windows.json -- --locked",
     "tauri": "tauri"
   },
