@@ -26,14 +26,22 @@ npm run package:windows --prefix gateway/gui
 
 Find the MSI and NSIS installers in `gateway/gui/src-tauri/target/release/bundle/`. Keep Node.js on PATH and Edge installed on the machine running the app. The Windows packages include the authentication scripts and their npm dependencies. The desktop app has not been validated on Linux or macOS.
 
-1. Open **GENAI Login**. **待命** means the local listener is ready. If the listener fails to start, check for a port conflict and restart the app.
+1. Open **GENAI Login**. **待命** means the local listener is ready. Use **账号与设置 → 监听端口** to choose a port from 1024 to 65535, even if the default port is occupied. Select **应用** to verify and save the new listener. This interrupts existing requests on the previous desktop listener. Update your clients to the displayed Base URL.
 2. Open **UMPASS 账号**, save your credentials to the system keyring and select **连接 GENAI**. Complete Duo when prompted.
 3. Use **复制地址** to copy the Base URL into your client. The default is `http://127.0.0.1:58379/v1`. Use `local-browser-session` as the compatibility key. List available IDs with the models endpoint.
-4. **断开** returns to standby and keeps the saved session. Closing the window leaves the listener in the system tray and releases the WebView. Click the tray icon or start the program again to restore it. Choose **退出网关** to stop the app and its own gateway. A separately started CLI process keeps running.
+4. **断开** returns to standby and keeps the saved session. Closing the window keeps the listener running in the system tray. Reopening within 15 seconds reuses the window. After that the app releases the hidden WebView to reduce memory use. Click the tray icon or start the program again to restore it. Choose **退出网关** to stop the app and its own gateway. A separately started CLI process keeps running.
+
+## Windows without an installer
+
+After the Windows build, run `./gateway/gui/scripts/package-portable.ps1` with PowerShell 7. Extract the entire ZIP from `gateway/gui/src-tauri/target/release/bundle/portable/` to a writable folder and open `genai-login-gui.exe`. Keep the gateway and auth folder alongside it. Node.js, Edge and WebView2 are still required. Settings and credentials remain in the normal per-user locations.
+
+This avoids the NSIS temporary extraction step if Setup reports “Error writing temporary file”. Check free space and whether your user can write to the Windows temporary directory. If `icacls` reports Low Mandatory Level on the installer, rebuild from trusted source in a normal user workspace. Low-integrity processes cannot write to ordinary medium-integrity folders. The ZIP does not establish publisher trust. Keep SmartScreen enabled.
 
 ## Background mode
 
-Start `genai-login-gui.exe --background` to run without opening a window. In **账号与设置** you can opt into silent startup at sign-in. Run `genai-login-gui.exe --quit` to exit the running desktop instance. Quitting interrupts active requests.
+Start `genai-login-gui.exe --background` to run without opening a window. In **账号与设置 → 启动与后台运行**, **开机自动启动** starts the app at sign-in. **静默启动** starts in the tray on manual launch or sign-in. Click the tray icon or open the app again to show its window. Enable **启动时自动连接 GENAI** separately to connect once when the desktop starts its gateway. The app checks the saved session first. If login is required, the saved account and Duo confirmation may be needed. All three switches default to off. The CLI supports `serve --auto-connect` for a single startup attempt.
+
+Set **空闲后自动待命** to 1–1440 minutes. The default is 30 minutes. Changes apply immediately and preserve elapsed idle time. Queued requests and active streams keep it awake. The timer starts when the last request ends. Reading status or listing models does not extend it. The local port stays open and the next generation request checks the saved session. Run `genai-login-gui.exe --quit` to exit the running desktop instance. Quitting interrupts active requests.
 
 ## CLI and API
 

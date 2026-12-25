@@ -24,4 +24,18 @@ jobs:
       - run: cargo fmt --manifest-path gateway/gui/src-tauri/Cargo.toml --check
       - run: cargo test --locked --manifest-path gateway/Cargo.toml --release
       - run: npm run package:windows --prefix gateway/gui
-      - run: node --test gateway/gui/test/ui.test.cjs
+      - name: Verify portable Windows layout
+        run: |
+          ./gateway/gui/scripts/package-portable.ps1
+          Expand-Archive gateway/gui/src-tauri/target/release/bundle/portable/*.zip "$env:RUNNER_TEMP/portable"
+          Set-Location (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64").FullName
+          if (!(Test-Path ./genai-login-gui.exe)) { throw 'Missing GUI' }
+          ./genai-login-gateway.exe --version
+          if ($LASTEXITCODE) { throw 'Gateway failed' }
+          node -e "require('./auth/auth.js'); require('./auth/browser-auth.js'); require('./auth/node_modules/playwright-core')"
+      - run: |
+          $env:GENAI_TEST_HELPER = (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64/auth/auth-helper.cjs").FullName
+          $env:GENAI_TEST_GATEWAY = (Get-Item "$env:RUNNER_TEMP/portable/GENAI-Login-*-windows-x64/genai-login-gateway.exe").FullName
+          cargo test --release --locked --manifest-path gateway/gui/src-tauri/Cargo.toml --lib port_change_preserves_listener_on_conflict -- --ignored
+          if ($LASTEXITCODE) { throw 'Port switch failed' }
+          node --test gateway/gui/test/*.test.cjs

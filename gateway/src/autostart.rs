@@ -55,7 +55,7 @@ fn install() -> Result<()> {
         .file_stem()
         .is_some_and(|name| name == "genai-login-gui");
     let args = if gui {
-        "--background"
+        "--autostart"
     } else {
         "serve --background"
     };
@@ -78,8 +78,8 @@ fn install() -> Result<()> {
         }
         let exe = executable()?;
         let plist = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{APP_ID}</string><key>ProgramArguments</key><array><string>{}</string>{}<string>--background</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><false/></dict></plist>\n",
-            xml_escape(&exe.to_string_lossy()), if gui { "" } else { "<string>serve</string>" }
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>{APP_ID}</string><key>ProgramArguments</key><array><string>{}</string>{}</array><key>RunAtLoad</key><true/><key>KeepAlive</key><false/></dict></plist>\n",
+            xml_escape(&exe.to_string_lossy()), if gui { "<string>--autostart</string>" } else { "<string>serve</string><string>--background</string>" }
         );
         atomic_write(&path, plist.as_bytes())?;
         return Ok(());

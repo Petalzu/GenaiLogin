@@ -4,6 +4,11 @@ The [VS Code extension](https://github.com/Petalzu/GenaiLogin/blob/vscode/CHANGE
 
 ## Unreleased · 0.0.1
 
+- Configurable listener port, optional startup connection and automatic standby after 30 minutes of inactivity.
+- Windows helper path fixes, long session storage in Credential Manager and more specific authentication errors.
+- Portable Windows ZIP and signing verification for installers.
+- Model shares, 24-hour and seven-day usage trends, and a filterable list of the last 100 generation requests.
+
 - Standalone Rust loopback service, CLI and desktop controls.
 - Windows packaging with the gateway and JavaScript authentication adapter.
 - Single-instance tray mode, silent startup and a filterable model list.

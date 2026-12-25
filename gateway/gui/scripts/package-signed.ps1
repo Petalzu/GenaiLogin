@@ -17,15 +17,33 @@ if (!$cert.HasPrivateKey -or !$cert.Verify() -or
     '1.3.6.1.5.5.7.3.3' -notin $usage.Value) {
     throw 'A trusted code signing certificate with a private key is required.'
 }
-$signTool = (Get-Command signtool.exe -ErrorAction Stop).Source
+function Find-SignTool {
+    $command = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    $root = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -Name KitsRoot10 -ErrorAction SilentlyContinue
+    if ($root) {
+        $tool = Get-ChildItem -Path (Join-Path $root 'bin\*\x64\signtool.exe') -File -ErrorAction SilentlyContinue |
+            Sort-Object { $_.Directory.Parent.Name -as [version] } -Descending |
+            Select-Object -First 1
+        if ($tool) { return $tool.FullName }
+    }
+    throw 'Install the Windows SDK Signing Tools or add signtool.exe to PATH.'
+}
+
+$signTool = Find-SignTool
 function Assert-TrustedSignature([string]$Path) {
+    # Require all embedded signatures to pass Authenticode policy, including timestamps.
+    & $signTool verify /pa /all /tw $Path
+    if ($LASTEXITCODE) { throw "SignTool verification failed or reported warnings for $Path" }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $Thumbprint -or
         !$signature.TimeStamperCertificate) { throw "Signature verification failed for $Path" }
 }
 
+$previousTool = $env:TAURI_WINDOWS_SIGNTOOL_PATH
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    $env:TAURI_WINDOWS_SIGNTOOL_PATH = $signTool
     $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
     cargo.exe build --locked --release --manifest-path ../Cargo.toml
     if ($LASTEXITCODE) { throw 'Gateway build failed.' }
@@ -55,5 +73,6 @@ try {
     Assert-TrustedSignature "$release/bundle/nsis/GENAI Login_${version}_x64-setup.exe"
     Write-Host 'Verified the gateway, desktop app and both Windows x64 installers.'
 } finally {
+    $env:TAURI_WINDOWS_SIGNTOOL_PATH = $previousTool
     Pop-Location
 }

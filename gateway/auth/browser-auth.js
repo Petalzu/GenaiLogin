@@ -398,6 +398,7 @@ async function browserLogin(session, credentials, signal, trace = () => {}, laun
         const navigationCode = /\b(ERR_[A-Z0-9_]+)\b/.exec(error?.message || '')?.[1];
         if (navigationCode) error.code = navigationCode;
         else if (/^[A-Z0-9_]+$/.test(error.cause?.code || '')) error.code = error.cause.code;
+        error.phase = phase;
         error.retryAuthentication = !submitted && !visitedDuo && !bounded.aborted;
         const code = bounded.aborted && error.code !== 'MFA_TIMEOUT' ? bounded.reason?.name : error.code || error.name;
         trace(`Browser login failed: phase=${phase} code=${typeof code === 'string' && /^[A-Za-z0-9_]+$/.test(code) ? code : 'UNKNOWN'}`);

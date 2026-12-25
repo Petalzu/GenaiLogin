@@ -26,6 +26,8 @@ enum Command {
     Serve {
         #[arg(long)]
         background: bool,
+        #[arg(long)]
+        auto_connect: bool,
     },
     Status,
     Connect,
@@ -54,20 +56,36 @@ enum AutostartCommand {
     Status,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let mut runtime = match cli.command {
+        None | Some(Command::Serve { .. }) => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            // The gateway is primarily I/O bound. Avoid one idle worker per logical CPU.
+            let cores = std::thread::available_parallelism().map_or(2, usize::from);
+            builder.worker_threads(cores.clamp(2, 4));
+            builder
+        }
+        _ => tokio::runtime::Builder::new_current_thread(),
+    };
+    runtime.enable_all().build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_owned()))
         .init();
-    let cli = Cli::parse();
     let store = ConfigStore::new()?;
     let mut config = store.load()?;
     if let Some(port) = cli.port {
         config.port = port;
         config.validate()?;
     }
-    match cli.command.unwrap_or(Command::Serve { background: false }) {
-        Command::Serve { background: _ } => {
+    match cli.command.unwrap_or(Command::Serve {
+        background: false,
+        auto_connect: false,
+    }) {
+        Command::Serve { auto_connect, .. } => {
             store.paths.ensure()?;
             let client = reqwest::Client::builder().build()?;
             let auth = Arc::new(AuthManager::new(
@@ -76,7 +94,7 @@ async fn main() -> Result<()> {
                 config.upstream_origin.clone(),
             )?);
             let stats = Arc::new(StatsStore::new(&store.paths).await?);
-            server::serve(config, auth, stats).await
+            server::serve(config, auth, stats, auto_connect).await
         }
         Command::Status => control_request(&config, "status").await,
         Command::Connect => control_request(&config, "connect").await,

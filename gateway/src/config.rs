@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{DEFAULT_PORT, SERVICE_NAME, UPSTREAM_ORIGIN};
 
+pub const DEFAULT_IDLE_MINUTES: u16 = 30;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
@@ -16,7 +18,10 @@ pub struct GatewayConfig {
     pub max_buffered_request_mib: usize,
     pub queue_timeout_seconds: u64,
     pub idle_timeout_seconds: u64,
+    pub idle_minutes: u16,
     pub autostart: bool,
+    pub silent_startup: bool,
+    pub auto_connect: bool,
 }
 
 impl Default for GatewayConfig {
@@ -29,7 +34,10 @@ impl Default for GatewayConfig {
             max_buffered_request_mib: 128,
             queue_timeout_seconds: 60,
             idle_timeout_seconds: 0,
+            idle_minutes: DEFAULT_IDLE_MINUTES,
             autostart: false,
+            silent_startup: false,
+            auto_connect: false,
         }
     }
 }
@@ -51,6 +59,10 @@ impl GatewayConfig {
         anyhow::ensure!(
             self.queue_timeout_seconds > 0,
             "queue_timeout_seconds must be positive"
+        );
+        anyhow::ensure!(
+            (1..=1440).contains(&self.idle_minutes),
+            "idle_minutes must be between 1 and 1440"
         );
         let origin = url::Url::parse(&self.upstream_origin).context("invalid upstream_origin")?;
         anyhow::ensure!(origin.scheme() == "https", "upstream_origin must use HTTPS");

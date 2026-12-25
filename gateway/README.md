@@ -19,6 +19,14 @@ Run `cargo build --locked --manifest-path gateway/Cargo.toml` before `npm run ta
 
 Keep the upstream on the official GENAI origin. Desktop and CLI use the same settings and platform credential store. The GUI communicates with the local process over loopback. The account password is entered through native commands or the CLI prompt. The Node helper takes input over stdin. Do not log this stream or its output. Browser authentication requires the official UMPASS and Duo flow.
 
+## Usage statistics
+
+The desktop dashboard counts authorized chat and image requests, including failures and cancellations. The model chart shows cumulative request or reported token shares. Hourly counters cover up to 168 hours. The seven-day view groups those counters into six-hour intervals. The newest 100 request summaries include model, type, status, timing and reported token counts. Missing usage is displayed as a dash. First-byte time measures the first upstream body bytes and may include authentication and queueing.
+
+Local status 499 denotes cancellation. A stream error may be counted as 502 even after an initial HTTP 200. Success rate and average duration cover classified records only. Older cumulative totals remain available without inventing timestamps or outcomes. The local history excludes prompt text, response bodies and credentials.
+
+The trend chart pairs total, input or output tokens with the cache hit rate on a separate 0–100% axis. The rate divides cached input tokens by input tokens from requests reporting cache data. Each interval uses summed counts. Missing cache reports and zero denominators leave gaps.
+
 ## Testing boundaries
 
 The UI test drives the compiled frontend in Edge with simulated Tauri commands. It checks retry, port display, copying, account focus and failed autostart updates. It does not exercise a real account, an installed package or the upstream service. For a desktop smoke test use an unused port, confirm the window reaches standby, then close it and verify the models endpoint still works. Reopen the app, exit through the tray menu and confirm the owned child exits.

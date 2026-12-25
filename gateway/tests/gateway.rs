@@ -2,6 +2,21 @@ use genai_gateway::config::GatewayConfig;
 use genai_gateway::stats::{request_model, UsageParser};
 
 #[test]
+fn idle_and_silent_startup_defaults_are_backwards_compatible() {
+    let mut config: GatewayConfig =
+        serde_json::from_str(r#"{"autostart":true,"auto_connect":true,"idle_timeout_seconds":45}"#)
+            .unwrap();
+    assert_eq!(config.idle_minutes, 30);
+    assert!(!config.silent_startup);
+    assert!(config.autostart && config.auto_connect);
+    for (minutes, valid) in [(0, false), (1, true), (1440, true), (1441, false)] {
+        config.idle_minutes = minutes;
+        assert_eq!(config.validate().is_ok(), valid);
+    }
+    assert_eq!(config.idle_timeout_seconds, 45);
+}
+
+#[test]
 fn rejects_invalid_local_settings() {
     assert!(GatewayConfig::default().validate().is_ok());
     for cfg in [

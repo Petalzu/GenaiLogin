@@ -61,6 +61,10 @@ code { font-family: inherit; user-select: all; }
 .meta code { color: #d2dbe7; }
 .meta svg { width: 15px; height: 15px; }
 #health { margin: 9px 2px 0; }
+#login-error { color: #ffb387; font-size: 13px; overflow-wrap: anywhere; }
+#port-form, #idle-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+#port, #idle-minutes { min-width: 86px; width: 110px; flex: 1; }
+#port-help, #health { overflow-wrap: anywhere; }
 .toolbar { justify-content: space-between; margin: 18px 0 12px; flex-wrap: wrap; }
 .toolbar label { background: #27272c; border: 1px solid var(--line); border-radius: 9px; padding: 6px 10px; color: var(--muted); width: min(190px,100%); }
 .toolbar input { width: 100%; outline: none; color: white; font-size: 13px; }
@@ -88,7 +92,7 @@ input[type=checkbox] { width: 34px; height: 20px; border-radius: 14px; appearanc
 input[type=checkbox]::before { display: block; content: ""; background: white; width: 14px; height: 14px; border-radius: 50%; }
 input:checked { background: #397ccd; }
 input:checked::before { transform: translateX(14px); }
-#quit-settings { color: #ffab93; }
+#quit-settings { color: #ffab93; flex: none; }
 @media (max-width: 760px) {
   #app { flex-direction: column; }
   #app aside { width: 100%; padding: 6px; border-bottom: 1px solid var(--line); }
